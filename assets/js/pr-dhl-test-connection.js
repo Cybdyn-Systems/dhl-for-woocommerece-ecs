@@ -4,6 +4,7 @@
 function dhlTestConnection(btn_id) {
 	var $ = jQuery;
 	var btn = $(btn_id);
+	var btn_text = btn.text();
 
 	// Remove elements after button
 	btn.nextAll().remove();
@@ -43,5 +44,16 @@ function dhlTestConnection(btn_id) {
 		}).insertAfter(btn);
 
 		loaderContainer.append(test_connection_text);
+	}).fail(function() {
+		// The server gave no usable answer, for example after a timeout
+		btn.attr('disabled', false);
+		btn.text(btn_text);
+		loaderContainer.remove();
+
+		$('<span/>', {
+			class: 'dhl_connection_error',
+		})
+			.text(dhl_test_con_obj.request_error)
+			.insertAfter(btn);
 	});
 }

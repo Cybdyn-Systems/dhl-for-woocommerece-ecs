@@ -24,7 +24,7 @@ class fpdi_pdf_parser extends pdf_parser
 	 *
 	 * @var array
 	 */
-	protected $_pages;
+	protected $_pages = array();
 
 	/**
 	 * Page count
@@ -136,7 +136,7 @@ class fpdi_pdf_parser extends pdf_parser
 		}
 
 		$res = $this->_getPageResources($obj[1][1]['/Parent']);
-		if ($res[0] == pdf_parser::TYPE_OBJECT)
+		if (is_array($res) && $res[0] == pdf_parser::TYPE_OBJECT)
 			return $res[1];
 		return $res;
 	}
@@ -305,7 +305,7 @@ class fpdi_pdf_parser extends pdf_parser
 		}
 
 		$res = $this->_getPageRotation($obj[1][1]['/Parent']);
-		if ($res[0] == pdf_parser::TYPE_OBJECT)
+		if (is_array($res) && $res[0] == pdf_parser::TYPE_OBJECT)
 			return $res[1];
 
 		return $res;

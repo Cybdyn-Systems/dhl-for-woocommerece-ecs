@@ -18,6 +18,18 @@ class Client extends API_Client
 {
 
 	/**
+	 * The code of exceptions for shipments that DHL has checked and refused.
+	 *
+	 * Any other failure leaves it open whether DHL has processed the shipment.
+	 */
+	const ERROR_REFUSED = 1;
+
+	/**
+	 * The origins for which DHL makes the handover IDs.
+	 */
+	const HANDOVER_ID_ORIGINS = array('IN', 'CN', 'HK', 'AU', 'SG', 'MY', 'TH', 'PH', 'NZ', 'JP', 'KR', 'TW');
+
+	/**
 	 * The DHL Pickup Account ID.
 	 *
 	 */
@@ -59,27 +71,35 @@ class Client extends API_Client
 	/**
 	 * Create shipping label
 	 *
-	 * @param int $order_id The order id.
+	 * @param Item_Info $item_info The details of the shipment.
+	 * @param string $shipment_id The ID for the new shipment, see {@link get_shipment_id()}.
 	 *
 	 * @since [*next-version*]
 	 *
 	 */
-	public function create_label(Item_Info $item_info)
+	public function create_label(Item_Info $item_info, $shipment_id)
 	{
 
 		$route = $this->shipping_label_route();
 
-		$data = $this->item_info_to_request_data($item_info);
+		$data = $this->item_info_to_request_data($item_info, $shipment_id);
 
 		$response = $this->post($route, $data);
 		$response_body = json_decode($response->body);
+		$error_code = 0;
 
 		if ($response->status === 200) {
 
-			if ($this->check_status_code($response_body) == 200) {
+			if ($this->is_successful($this->check_status_code($response_body))) {
 
-				return $this->get_label_content($response_body);
+				$label = $this->get_label_content($response_body);
 
+				if ($label) {
+					return $label;
+				}
+
+			} else {
+				$error_code = static::ERROR_REFUSED;
 			}
 		}
 
@@ -87,7 +107,8 @@ class Client extends API_Client
 			sprintf(
 				__('Failed to create label: %s', 'dhl-for-woocommerce'),
 				$this->generate_error_details($response_body)
-			)
+			),
+			$error_code
 		);
 	}
 
@@ -124,8 +145,11 @@ class Client extends API_Client
 			)
 		);
 
-		if (!in_array($country_code, array('IN', 'CN', 'HK', 'AU', 'SG', 'MY', 'TH'))) {
-			$data['closeOutRequest']['bd']['handoverID'] = 'C' . date("YmdHis");
+		$handover_id = '';
+
+		if (!in_array($country_code, static::HANDOVER_ID_ORIGINS)) {
+			$handover_id = $this->get_handover_id();
+			$data['closeOutRequest']['bd']['handoverID'] = $handover_id;
 			$data['closeOutRequest']['bd']['generateHandover'] = 'N';
 		}
 
@@ -140,9 +164,15 @@ class Client extends API_Client
 
 			$status_code = $this->check_status_code($response_body, 'closeOutResponse');
 
-			if ($status_code == 200 || $status_code == 204) {
+			if ($this->is_successful($status_code) || $status_code == 204) {
 
-				return $this->get_closeout_content($response_body, $shipment_ids);
+				$closeout = $response_body->closeOutResponse->bd;
+
+				if (empty($closeout->handoverID)) {
+					$closeout->handoverID = $handover_id;
+				}
+
+				return $closeout;
 
 			}
 		}
@@ -166,106 +196,183 @@ class Client extends API_Client
 		return $label_response->$response_type->bd->responseStatus->code;
 	}
 
+	/**
+	 * Checks whether a status code means that DHL has processed the request.
+	 *
+	 * @param int|string $code The status code.
+	 *
+	 * @return bool True for "successful" (200) and "successful with warning" (300).
+	 */
+	protected function is_successful($code)
+	{
+		return $code == 200 || $code == 300;
+	}
+
 	public function get_label_content($label_response)
 	{
 
-		if (!isset($label_response->labelResponse->bd->labels)) {
-			throw new Exception(__('Label info is not exist!', 'dhl-for-woocommerce'));
+		if (empty($label_response->labelResponse->bd->labels)) {
+			return false;
 		}
 
-		$labels_info = $label_response->labelResponse->bd->labels;
+		foreach ($label_response->labelResponse->bd->labels as $info) {
 
-		foreach ($labels_info as $info) {
-
-			if (!isset($info->content)) {
-				throw new Exception(__('Label content is not exist!', 'dhl-for-woocommerce'));
-			} elseif (!isset($info->shipmentID)) {
-				throw new Exception(__('Shipment ID is not exist!', 'dhl-for-woocommerce'));
-			} else {
-
+			if (!empty($info->content) && !empty($info->shipmentID)) {
 				return $info;
-
 			}
 		}
 
 		return false;
 	}
 
-	public function get_closeout_content($response, $shipment_ids)
+	/**
+	 * Finds the shipments that DHL did not close out, since a close out can be partially successful.
+	 *
+	 * @param object $closeout The "bd" part of the close out response.
+	 * @param string[] $shipment_ids The shipment IDs that were submitted. Leave empty to check all that DHL listed.
+	 *
+	 * @return string[] The reasons given by DHL, with the shipment IDs as keys.
+	 */
+	public function get_failed_closeouts($closeout, $shipment_ids)
 	{
 
-		if (!isset($response->closeOutResponse->bd->handoverID)) {
-			throw new Exception(__('Handover ID does not exist!', 'dhl-for-woocommerce'));
+		$statuses = array();
+
+		if (isset($closeout->shipmentItems) && is_array($closeout->shipmentItems)) {
+
+			foreach ($closeout->shipmentItems as $item) {
+
+				if (isset($item->shipmentID, $item->responseStatus->code)) {
+					$statuses[$item->shipmentID] = $item->responseStatus;
+				}
+			}
 		}
 
-		if (!isset($response->closeOutResponse->bd->responseStatus->messageDetails) && count($shipment_ids) < 1) {
-			throw new Exception(__('Message Detail does not exist!', 'dhl-for-woocommerce'));
+		if (empty($shipment_ids)) {
+			$shipment_ids = array_keys($statuses);
 		}
 
-		return $response->closeOutResponse->bd;
+		$all_successful = isset($closeout->responseStatus->code) && $this->is_successful($closeout->responseStatus->code);
+		$failed = array();
+
+		foreach ($shipment_ids as $shipment_id) {
+
+			if (!isset($statuses[$shipment_id])) {
+
+				// Without a status for the shipment, only a fully successful close out confirms it
+				if (!$all_successful) {
+					$failed[$shipment_id] = __('DHL did not confirm the close out of this shipment.', 'dhl-for-woocommerce');
+				}
+
+			} elseif (!$this->is_successful($statuses[$shipment_id]->code)) {
+
+				$failed[$shipment_id] = $this->get_status_text($statuses[$shipment_id]);
+			}
+		}
+
+		return $failed;
+	}
+
+	/**
+	 * Finds the warnings of a close out that DHL did accept.
+	 *
+	 * @param object $closeout The "bd" part of the close out response.
+	 *
+	 * @return string[] The warnings in plain text.
+	 */
+	public function get_closeout_warnings($closeout)
+	{
+
+		$warnings = array();
+		$items = isset($closeout->shipmentItems) && is_array($closeout->shipmentItems) ? $closeout->shipmentItems : array();
+
+		foreach (array_merge(array($closeout), $items) as $item) {
+
+			if (isset($item->responseStatus->code) && $item->responseStatus->code == 300) {
+				$shipment_id_text = isset($item->shipmentID) ? $item->shipmentID . ' - ' : '';
+				$warnings[] = $shipment_id_text . $this->get_status_text($item->responseStatus);
+			}
+		}
+
+		return $warnings;
+	}
+
+	/**
+	 * Retrieves the message of a response status, along with its details.
+	 *
+	 * @param object $status The response status.
+	 *
+	 * @return string The message in plain text.
+	 */
+	protected function get_status_text($status)
+	{
+
+		$texts = array();
+
+		if (!empty($status->message) && is_string($status->message)) {
+			$texts[] = $status->message;
+		}
+
+		$texts = array_merge($texts, $this->get_message_details($status));
+
+		return empty($texts) ? sprintf(__('DHL status code %s', 'dhl-for-woocommerce'), $status->code) : implode(' - ', $texts);
+	}
+
+	/**
+	 * Retrieves the details of a response status.
+	 *
+	 * They are documented as a list of objects, but DHL's close out sample has plain text.
+	 *
+	 * @param object $status The response status.
+	 *
+	 * @return string[] The details in plain text.
+	 */
+	public function get_message_details($status)
+	{
+
+		$texts = array();
+		$details = isset($status->messageDetails) ? $status->messageDetails : array();
+
+		foreach (is_array($details) ? $details : array($details) as $detail) {
+
+			$detail = isset($detail->messageDetail) ? $detail->messageDetail : $detail;
+
+			if (!empty($detail) && is_string($detail)) {
+				$texts[] = $detail;
+			}
+		}
+
+		return $texts;
 	}
 
 	public function generate_error_details($label_response, $response_type = 'labelResponse')
 	{
 
-		$error_details = '';
+		$body = isset($label_response->$response_type->bd) ? $label_response->$response_type->bd : null;
+		$items_keys = array(
+			'labelResponse' => 'labels',
+			'pickupResponse' => 'handoverItems',
+			'pickupLabelResponse' => 'handoverItems',
+		);
+		$items_key = isset($items_keys[$response_type]) ? $items_keys[$response_type] : 'shipmentItems';
 
-		if ($response_type == 'labelResponse') {
-
-			if (isset($label_response->$response_type->bd->labels)) {
-
-				$labels = $label_response->$response_type->bd->labels;
-
-				$error_details .= $this->get_error_lists($labels);
-
-			}
-
-		} elseif ($response_type == 'closeOutResponse' || $response_type == 'deleteShipmentResp') {
-
-			if (isset($label_response->$response_type->bd->shipmentItems)) {
-
-				$items = $label_response->$response_type->bd->shipmentItems;
-
-				$error_details .= $this->get_error_lists($items);
-			}
-
-		}
-
+		$error_lists = isset($body->$items_key) ? $this->get_error_lists($body->$items_key) : '';
+		$message_details = isset($body->responseStatus) ? $this->get_message_details($body->responseStatus) : array();
 
 		$error_exception = '';
-		$response_status = $label_response->$response_type->bd->responseStatus;
 
-		if (isset($response_status->message)) {
-			$error_exception .= $response_status->message . '<br /> ';
+		if (!empty($body->responseStatus->message)) {
+			$error_exception .= esc_html($body->responseStatus->message) . '<br /> ';
 		}
 
-		if (isset($response_status->messageDetails[0]->messageDetail)) {
-
-			$message_details = '';
-			foreach ($response_status->messageDetails as $message_detail) {
-
-				if (isset($message_detail->messageDetail)) {
-					$message_details .= $message_detail->messageDetail . '<br />';
-				}
-
-			}
-
-			if (!empty($message_detail)) {
-
-				$error_exception .= 'Error Details: ' . $message_details;
-
-			}
-
+		if (!empty($message_details)) {
+			$error_exception .= 'Error Details: ' . implode('<br />', array_map('esc_html', $message_details)) . '<br />';
 		}
 
-		if (!empty($error_details)) {
-
-			$error_exception .= '<ul class = "wc_dhl_error">' . $error_details . '</ul>';
-
-		} else {
-
-			$error_exception .= __('Error message detail is not exist!', 'dhl-for-woocommerce');
-
+		if (!empty($error_lists)) {
+			$error_exception .= '<ul class = "wc_dhl_error">' . $error_lists . '</ul>';
+		} elseif (empty($message_details)) {
+			$error_exception .= __('DHL did not give a reason.', 'dhl-for-woocommerce');
 		}
 
 		return $error_exception;
@@ -278,23 +385,22 @@ class Client extends API_Client
 
 		foreach ($items as $item) {
 
-			if (!isset($item->responseStatus->messageDetails)) {
+			// Shipments without a problem are listed as well
+			if (!isset($item->responseStatus) || (isset($item->responseStatus->code) && $this->is_successful($item->responseStatus->code))) {
 				continue;
 			}
 
-			$shipment_id_text = '';
-			if (isset($item->shipmentID)) {
-				$shipment_id_text = $item->shipmentID . ' - ';
+			$texts = $this->get_message_details($item->responseStatus);
+
+			if (empty($texts) && !empty($item->responseStatus->message)) {
+				$texts = array($item->responseStatus->message);
 			}
 
-			foreach ($item->responseStatus->messageDetails as $message_detail) {
+			$item_id = isset($item->shipmentID) ? $item->shipmentID : (isset($item->handoverID) ? $item->handoverID : '');
+			$shipment_id_text = empty($item_id) ? '' : $item_id . ' - ';
 
-				if (isset($message_detail->messageDetail)) {
-
-					$error_details .= '<li>' . $shipment_id_text . $message_detail->messageDetail . '</li>';
-
-				}
-
+			foreach ($texts as $text) {
+				$error_details .= '<li>' . esc_html($shipment_id_text . $text) . '</li>';
 			}
 
 		}
@@ -318,6 +424,18 @@ class Client extends API_Client
 			return 'CLOSEOUT';
 		} elseif ($type == 'create') {
 			return 'LABEL';
+		} elseif ($type == 'edit') {
+			return 'EDITSHIPMENT';
+		} elseif ($type == 'reprint') {
+			return 'LABELREPRINT';
+		} elseif ($type == 'track') {
+			return 'TRACKITEM';
+		} elseif ($type == 'pickup') {
+			return 'PICKUP';
+		} elseif ($type == 'pickup_label') {
+			return 'PICKUPLABEL';
+		} elseif ($type == 'manifest') {
+			return 'MANIFEST';
 		}
 	}
 
@@ -352,32 +470,44 @@ class Client extends API_Client
 	}
 
 	/**
-	 * Get message version.
+	 * Generates the ID for a new shipment.
 	 *
-	 * @return string The version of the message.
+	 * @param string $prefix The customer prefix.
+	 * @param string $id The order ID.
+	 *
+	 * @return string The shipment ID.
 	 */
-	protected function get_shipment_id($prefix, $id)
+	public function get_shipment_id($prefix, $id)
 	{
 		$prefix = trim($prefix);
 		return $prefix . $id . time();
 	}
 
 	/**
+	 * Generates a handover ID, for when DHL does not make one.
+	 *
+	 * @return string The handover ID.
+	 */
+	public function get_handover_id()
+	{
+		return 'C' . date('YmdHis');
+	}
+
+	/**
 	 * Transforms an item info object into a request data array.
 	 *
 	 * @param Item_Info $item_info The item info object to transform.
+	 * @param string $shipment_id The ID for the new shipment.
 	 *
 	 * @return array The request data for the given item info object.
 	 */
-	protected function item_info_to_request_data(Item_Info $item_info)
+	protected function item_info_to_request_data(Item_Info $item_info, $shipment_id)
 	{
-		$shipmentid = $this->get_shipment_id($item_info->shipment['prefix'], $item_info->shipment['order_id']);
-
 		$shipment_item = array(
 			//'returnAddress' 	=> $return_address,
 //			'consigneeAddress' 	=> $this->get_consignee( $item_info ),
 			'consigneeAddress' => $item_info->consignee,
-			'shipmentID' => $shipmentid,
+			'shipmentID' => $shipment_id,
 			'packageDesc' => $item_info->shipment['description'],
 			'totalWeight' => $item_info->shipment['weight'],
 			'totalWeightUOM' => $item_info->shipment['weightUom'],
@@ -402,8 +532,6 @@ class Client extends API_Client
 			),
 		);
 
-		$shipperAddressWithTaxID = array(); // Will contain Tax ID info, if present
-
 		// Set cross-border fields
 		if ($item_info->isCrossBorder) {
 			$contents = $item_info->contents;
@@ -423,6 +551,15 @@ class Client extends API_Client
 					'hsCode' => $content['hs_code'],
 				);
 
+				// Only declare products that do contain batteries, "00" means that there are none
+				if (!empty($content['dangerous_goods']) && $content['dangerous_goods'] !== '00') {
+					$shipment_content['contentIndicator'] = $content['dangerous_goods'];
+				}
+
+				if (!empty($content['manufacturer'])) {
+					$shipment_content['manufacturerAddress'] = $content['manufacturer'];
+				}
+
 				$shipment_contents[] = $shipment_content;
 			}
 
@@ -435,12 +572,10 @@ class Client extends API_Client
 			if (!empty($item_info->shipment['dangerous_goods'])) {
 				$shipment_item['contentIndicator'] = $item_info->shipment['dangerous_goods'];
 			}
-
-			// Cross border should contain Tax ID info if present
-			$shipperAddressWithTaxID = $item_info->shipper_address_w_tax;
 		}
 
-		if (!empty($item_info->shipment['obox_service'])) {
+		// Open Box is only available for domestic shipments
+		if (!empty($item_info->shipment['obox_service']) && !$item_info->isCrossBorder) {
 			$shipment_item['valueAddedServices']['valueAddedService'][] =
 				array(
 					'vasCode' => $item_info->shipment['obox_service']
@@ -460,7 +595,7 @@ class Client extends API_Client
 					'pickupAccountId' => $this->pickup_id,
 					'soldToAccountId' => $this->soldto_id,
 					'pickupAddress' => $item_info->shipper,
-					//'shipperAddress' 	=> $shipperAddressWithTaxID,
+					'shipperAddress' => $item_info->shipper_address,
 					'shipmentItems' => array($shipment_item),
 					'label' => array(
 						'format' => $item_info->body['label_format'],
@@ -472,11 +607,18 @@ class Client extends API_Client
 			)
 		);
 
-		if (!empty($shipperAddressWithTaxID['fiscalIdType'])) {
-			$request_data['labelRequest']['bd']['shipperAddress'] = $shipperAddressWithTaxID;
+		$request_data = Args_Parser::unset_empty_values($request_data);
+
+		// Added afterwards, because zero has a meaning in the fields for exports from India
+		if (!empty($item_info->india_shipment)) {
+			$request_data['labelRequest']['bd']['shipmentItems'][0] += $item_info->india_shipment;
 		}
 
-		return Args_Parser::unset_empty_values($request_data);
+		foreach ($item_info->india_contents as $index => $fields) {
+			$request_data['labelRequest']['bd']['shipmentItems'][0]['shipmentContents'][$index] += $fields;
+		}
+
+		return $request_data;
 	}
 
 	protected function get_consignee(Item_Info $item_info)
@@ -539,19 +681,463 @@ class Client extends API_Client
 
 		if ($response->status === 200) {
 
-			if ($this->check_status_code($response_body, 'deleteShipmentResp') == 200) {
+			if ($this->is_successful($this->check_status_code($response_body, 'deleteShipmentResp'))) {
 
 				return $response_body->deleteShipmentResp->bd;
 
 			}
 		}
 
+		// 202 is a validation failure. The other codes for a shipment are system errors, after which it may still exist.
+		$is_refused = $response->status === 200
+			&& isset($response_body->deleteShipmentResp->bd->shipmentItems[0]->responseStatus->code)
+			&& $response_body->deleteShipmentResp->bd->shipmentItems[0]->responseStatus->code == 202;
+
 		throw new Exception(
 			sprintf(
 				__('Failed to delete label: %s', 'dhl-for-woocommerce'),
 				$this->generate_error_details($response_body, 'deleteShipmentResp')
+			),
+			$is_refused ? static::ERROR_REFUSED : 0
+		);
+	}
+
+	/**
+	 * Changes a shipment that DHL already has, and gets a new label for it.
+	 *
+	 * @param Item_Info $item_info The new details of the shipment.
+	 * @param string $shipment_id The ID of the existing shipment.
+	 *
+	 * @return object The label, like the one from {@link create_label()}.
+	 *
+	 * @throws Exception
+	 */
+	public function edit_label(Item_Info $item_info, $shipment_id)
+	{
+		$data = $this->item_info_to_request_data($item_info, $shipment_id);
+		$data['labelRequest']['hdr']['messageType'] = $this->get_type('edit');
+
+		// Pieces are not part of this request. They hold the order ID, which DHL bills domestic shipments with.
+		unset($data['labelRequest']['bd']['shipmentItems'][0]['shipmentPieces']);
+
+		if (!$item_info->isCrossBorder) {
+			$data['labelRequest']['bd']['shipmentItems'][0]['billingReference1'] = (string)$item_info->shipment['order_id'];
+		}
+
+		$response = $this->post($this->shipping_label_route() . '/Edit', $data);
+		$response_body = json_decode($response->body);
+		$error_code = 0;
+
+		if ($response->status === 200) {
+
+			if ($this->is_successful($this->check_status_code($response_body))) {
+
+				$label = $this->get_label_content($response_body);
+
+				if ($label) {
+					return $label;
+				}
+
+			} else {
+				$error_code = static::ERROR_REFUSED;
+			}
+		}
+
+		throw new Exception(
+			sprintf(
+				__('Failed to change the label: %s', 'dhl-for-woocommerce'),
+				$this->generate_error_details($response_body)
+			),
+			$error_code
+		);
+	}
+
+	/**
+	 * Gets the label of an existing shipment again.
+	 *
+	 * @param string $shipment_id The shipment ID.
+	 *
+	 * @return string The label as DHL sent it: base64 encoded for PDF and PNG, plain text for ZPL.
+	 *
+	 * @throws Exception
+	 */
+	public function reprint_label($shipment_id)
+	{
+		$data = $this->get_request_data('labelReprintRequest', 'reprint', '1.1', array(
+			'shipmentItems' => array(
+				array('shipmentID' => (string)$shipment_id),
+			),
+		));
+
+		$response = $this->post($this->shipping_label_route() . '/Reprint', $data);
+		$response_body = json_decode($response->body);
+
+		if ($response->status === 200) {
+
+			$this->check_status_code($response_body, 'labelReprintResponse');
+
+			foreach ($this->get_list($response_body->labelReprintResponse->bd, 'shipmentItems') as $item) {
+
+				if (isset($item->shipmentID) && $item->shipmentID == $shipment_id && !empty($item->content) && is_string($item->content)) {
+					return $item->content;
+				}
+			}
+		}
+
+		throw new Exception(
+			sprintf(
+				__('Failed to reprint the label: %s', 'dhl-for-woocommerce'),
+				$this->generate_error_details($response_body, 'labelReprintResponse')
 			)
 		);
+	}
+
+	/**
+	 * Gets the delivery events of a shipment.
+	 *
+	 * @param string $shipment_id The shipment ID.
+	 *
+	 * @return object|null The shipment with its "events", or null if DHL does not know it (yet).
+	 *
+	 * @throws Exception
+	 */
+	public function track_shipment($shipment_id)
+	{
+		$data = $this->get_request_data('trackItemRequest', 'track', '1.0', array(
+			'trackingReferenceNumber' => array((string)$shipment_id),
+		));
+
+		$response = $this->post('rest/v3/Tracking', $data);
+		$response_body = json_decode($response->body);
+
+		if ($response->status === 200) {
+
+			$status_code = $this->check_status_code($response_body, 'trackItemResponse');
+
+			foreach ($this->get_list($response_body->trackItemResponse->bd, 'shipmentItems') as $item) {
+
+				if (isset($item->shipmentID) && $item->shipmentID == $shipment_id) {
+					return $item;
+				}
+			}
+
+			if ($this->is_successful($status_code)) {
+				return null;
+			}
+		}
+
+		throw new Exception(
+			sprintf(
+				__('Failed to get the tracking events: %s', 'dhl-for-woocommerce'),
+				$this->generate_error_details($response_body, 'trackItemResponse')
+			)
+		);
+	}
+
+	/**
+	 * Books a pickup.
+	 *
+	 * @param array $handover_item The handover item as DHL defines it, see {@link \PR_DHL_API_eCS_Asia::request_pickup()}.
+	 *
+	 * @return array The "handover_id", the "date" (can be empty) and the "windows", each with a "start" and an "end".
+	 *
+	 * @throws Exception If DHL did not accept the pickup. The message has the available times, when DHL gives them.
+	 */
+	public function request_pickup($handover_item)
+	{
+		$data = $this->get_request_data('pickupRequest', 'pickup', '1.2', array(
+			'handoverItems' => array($handover_item),
+		));
+
+		$response = $this->post('rest/v2/Order/Shipment/Pickup', $data);
+		$response_body = json_decode($response->body);
+		$windows = array();
+		$error_code = 0;
+
+		if ($response->status === 200) {
+
+			$status_code = $this->check_status_code($response_body, 'pickupResponse');
+			$items = $this->get_list($response_body->pickupResponse->bd, 'handoverItems');
+			$item = empty($items) ? new stdClass() : $items[0];
+			$windows = $this->get_pickup_windows($item);
+
+			// There is one handover, so its own status decides
+			$item_code = isset($item->responseStatus->code) ? $item->responseStatus->code : $status_code;
+
+			if ($this->is_successful($item_code) && ($this->is_successful($status_code) || $status_code == 204)) {
+
+				return array(
+					'handover_id' => empty($item->handoverID) ? (isset($handover_item['handoverID']) ? $handover_item['handoverID'] : '') : (string)$item->handoverID,
+					'date' => empty($item->actualPickupDate) || $item->actualPickupDate === 'null' ? '' : (string)$item->actualPickupDate,
+					'windows' => $windows,
+				);
+			}
+
+			$error_code = static::ERROR_REFUSED;
+		}
+
+		$error = sprintf(
+			__('Failed to book the pickup: %s', 'dhl-for-woocommerce'),
+			$this->generate_error_details($response_body, 'pickupResponse')
+		);
+
+		if (!empty($windows)) {
+			$error .= '<br />' . __('DHL can pick up at these times:', 'dhl-for-woocommerce') . '<ul>';
+
+			foreach ($windows as $window) {
+				$error .= '<li>' . esc_html($window['start'] . ' - ' . $window['end']) . '</li>';
+			}
+
+			$error .= '</ul>';
+		}
+
+		throw new Exception($error, $error_code);
+	}
+
+	/**
+	 * Retrieves the pickup times from a handover item of DHL.
+	 *
+	 * @param object $item The handover item.
+	 *
+	 * @return array[] A list of times, each with a "start" and an "end".
+	 */
+	protected function get_pickup_windows($item)
+	{
+		$windows = array();
+
+		if (!isset($item->pickupWindows) || !is_object($item->pickupWindows)) {
+			return $windows;
+		}
+
+		foreach ($this->get_list($item->pickupWindows, 'pickupWindow') as $window) {
+
+			if (!empty($window->pickupStartDateTime) && !empty($window->pickupEndDateTime)) {
+				$windows[] = array(
+					'start' => (string)$window->pickupStartDateTime,
+					'end' => (string)$window->pickupEndDateTime,
+				);
+			}
+		}
+
+		return $windows;
+	}
+
+	/**
+	 * Gets the documents for a pickup in China.
+	 *
+	 * @param string $handover_id The handover ID of the pickup.
+	 *
+	 * @return array The "handover_note" (base64 encoded PDF, can be empty), the "bag_labels" (list of the same)
+	 *               and the "warning" of DHL (can be empty), for example when the bag labels have expired.
+	 *
+	 * @throws Exception If DHL has neither of them.
+	 */
+	public function get_pickup_label($handover_id)
+	{
+		$data = $this->get_request_data('pickupLabelRequest', 'pickup_label', '1.2', array(
+			'handoverItems' => array(
+				array('handoverID' => (string)$handover_id),
+			),
+		));
+
+		$response = $this->post('rest/v2/Order/Shipment/PickupLabel', $data);
+		$response_body = json_decode($response->body);
+
+		if ($response->status === 200) {
+
+			$this->check_status_code($response_body, 'pickupLabelResponse');
+
+			foreach ($this->get_list($response_body->pickupLabelResponse->bd, 'handoverItems') as $item) {
+
+				$bag_labels = array();
+
+				foreach ($this->get_list($item, 'bags') as $bag) {
+					foreach ($this->get_list($bag, 'bagLabel') as $bag_label) {
+						if (!empty($bag_label) && is_string($bag_label)) {
+							$bag_labels[] = $bag_label;
+						}
+					}
+				}
+
+				$handover_note = !empty($item->handoverNote) && is_string($item->handoverNote) ? $item->handoverNote : '';
+
+				if ($handover_note !== '' || !empty($bag_labels)) {
+					$has_problem = isset($item->responseStatus->code) && !$this->is_successful($item->responseStatus->code);
+
+					return array(
+						'handover_note' => $handover_note,
+						'bag_labels' => $bag_labels,
+						'warning' => $has_problem ? $this->get_status_text($item->responseStatus) : '',
+					);
+				}
+			}
+		}
+
+		throw new Exception(
+			sprintf(
+				__('Failed to get the pickup label: %s', 'dhl-for-woocommerce'),
+				$this->generate_error_details($response_body, 'pickupLabelResponse')
+			)
+		);
+	}
+
+	/**
+	 * Sends the details of shipments whose labels the shop prints itself.
+	 *
+	 * DHL accepts up to 100 shipments at a time, either all domestic or all international.
+	 *
+	 * @param Item_Info[] $item_infos The details of the shipments, with the shipment IDs as keys.
+	 * @param bool $is_cross_border Whether the shipments are international.
+	 * @param array $shipper_address The address of the shop, mandatory for international shipments.
+	 * @param string $country_code The country of the shop.
+	 *
+	 * @return object The "bd" part of the response.
+	 *
+	 * @throws Exception
+	 */
+	public function send_manifest($item_infos, $is_cross_border, $shipper_address, $country_code)
+	{
+		$handover_id = ($is_cross_border && in_array($country_code, static::HANDOVER_ID_ORIGINS)) ? '' : $this->get_handover_id();
+
+		// The fields of a label request that a manifest has too
+		$item_fields = array_flip(array(
+			'consigneeAddress', 'shipmentID', 'packageDesc', 'totalWeight', 'totalWeightUOM', 'productCode', 'incoterm',
+			'contentIndicator', 'codValue', 'insuranceValue', 'totalValue', 'currency', 'remarks', 'valueAddedServices',
+		));
+		$content_fields = array_flip(array(
+			'skuNumber', 'description', 'descriptionExport', 'itemValue', 'itemQuantity', 'contentIndicator', 'countryOfOrigin', 'hsCode',
+		));
+		$address_fields = array_flip(array(
+			'companyName', 'name', 'address1', 'address2', 'address3', 'city', 'state', 'country', 'postCode', 'phone', 'email', 'idNumber', 'idType',
+		));
+		$shipment_items = array();
+
+		// Only domestic addresses have a district
+		if (!$is_cross_border) {
+			$address_fields['district'] = true;
+		}
+
+		foreach ($item_infos as $shipment_id => $item_info) {
+			$data = $this->item_info_to_request_data($item_info, (string)$shipment_id);
+			$label_item = $data['labelRequest']['bd']['shipmentItems'][0];
+			$shipment_item = array_intersect_key($label_item, $item_fields);
+			$shipment_item['consigneeAddress'] = array_intersect_key($shipment_item['consigneeAddress'], $address_fields);
+
+			if (!empty($label_item['shipmentContents'])) {
+				foreach ($label_item['shipmentContents'] as $content) {
+					$shipment_item['shipmentContents'][] = array_intersect_key($content, $content_fields);
+				}
+			}
+
+			if (!$is_cross_border) {
+				$shipment_item['billingReference1'] = (string)$item_info->shipment['order_id'];
+				// The shop has to print the routing codes on its labels
+				$shipment_item['isRoutingInfoRequired'] = 'Y';
+
+				// Shorter than on a label request
+				if (isset($shipment_item['consigneeAddress']['companyName'])) {
+					$shipment_item['consigneeAddress']['companyName'] = mb_substr($shipment_item['consigneeAddress']['companyName'], 0, 30, 'UTF-8');
+				}
+
+				// DHL only accepts multiples of 500 dong within Vietnam, here for the insurance too
+				if (!empty($shipment_item['insuranceValue']) && $shipment_item['currency'] === 'VND' && $shipment_item['consigneeAddress']['country'] === 'VN') {
+					$shipment_item['insuranceValue'] = max(500, round($shipment_item['insuranceValue'] / 500) * 500);
+				}
+			}
+
+			$shipment_items[] = $shipment_item;
+		}
+
+		$body = array(
+			'generateHandover' => empty($handover_id) ? 'Y' : 'N',
+			'handoverMethod' => 1,
+		);
+
+		if (!empty($handover_id)) {
+			$body['handoverID'] = $handover_id;
+		}
+
+		if (!empty($shipper_address)) {
+			$body['shipperAddress'] = array_intersect_key($shipper_address, $address_fields);
+		}
+
+		$body['shipmentItems'] = $shipment_items;
+
+		$route = 'rest/v2/Order/Shipment/Manifest' . ($is_cross_border ? '' : '/Domestic');
+		$response = $this->post($route, $this->get_request_data('manifestRequest', 'manifest', '1.3', $body));
+		$response_body = json_decode($response->body);
+		$error_code = 0;
+
+		if ($response->status === 200) {
+
+			$status_code = $this->check_status_code($response_body, 'manifestResponse');
+
+			if ($this->is_successful($status_code) || $status_code == 204) {
+
+				$manifest = $response_body->manifestResponse->bd;
+
+				if (empty($manifest->handoverID)) {
+					$manifest->handoverID = $handover_id;
+				}
+
+				return $manifest;
+			}
+
+			$error_code = static::ERROR_REFUSED;
+		}
+
+		throw new Exception(
+			sprintf(
+				__('Failed to send the manifest: %s', 'dhl-for-woocommerce'),
+				$this->generate_error_details($response_body, 'manifestResponse')
+			),
+			$error_code
+		);
+	}
+
+	/**
+	 * Builds the data of a request.
+	 *
+	 * @param string $root The name of the request.
+	 * @param string $type The type of the message, see {@link get_type()}.
+	 * @param string $version The version of the message.
+	 * @param array $body The body, without the accounts.
+	 *
+	 * @return array The request data.
+	 */
+	protected function get_request_data($root, $type, $version, $body)
+	{
+		return array(
+			$root => array(
+				'hdr' => array(
+					'messageType' => $this->get_type($type),
+					'messageDateTime' => $this->get_datetime(),
+					'messageVersion' => $version,
+					'messageLanguage' => $this->get_language()
+				),
+				'bd' => array(
+					'pickupAccountId' => $this->pickup_id,
+					'soldToAccountId' => $this->soldto_id,
+				) + $body
+			)
+		);
+	}
+
+	/**
+	 * Retrieves a list from a response, in which a single entry is not always wrapped in a list.
+	 *
+	 * @param object $parent The part of the response that has the list.
+	 * @param string $key The name of the list.
+	 *
+	 * @return array The list, empty if there is none.
+	 */
+	protected function get_list($parent, $key)
+	{
+		if (empty($parent->$key)) {
+			return array();
+		}
+
+		return is_array($parent->$key) ? array_values($parent->$key) : array($parent->$key);
 	}
 
 	/**

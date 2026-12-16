@@ -45,6 +45,11 @@ class PR_DHL_API_Factory
 				case 'VN':
 				case 'AU':
 				case 'IN':
+				case 'PH':
+				case 'NZ':
+				case 'JP':
+				case 'KR':
+				case 'TW':
 					$dhl_obj = new PR_DHL_API_eCS_Asia($country_code);
 					break;
 				case 'DE':

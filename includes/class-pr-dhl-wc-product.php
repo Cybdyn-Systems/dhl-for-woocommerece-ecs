@@ -169,12 +169,12 @@ if (!class_exists('PR_DHL_WC_Product')) :
 
 					?>
 					<div class="hidden dhl_hs_code_inline" id="dhl_hs_code_inline_<?php echo $post_id; ?>">
-						<div id="dhl_hs_code"><?php echo get_post_meta($post_id, '_dhl_hs_code', true); ?></div>
+						<div id="dhl_hs_code"><?php echo esc_html(get_post_meta($post_id, '_dhl_hs_code', true)); ?></div>
 					</div>
 					<div class="hidden dhl_manufacture_country_inline"
 						 id="dhl_manufacture_country_inline_<?php echo $post_id; ?>">
 						<div
-							id="dhl_manufacture_country"><?php echo get_post_meta($post_id, '_dhl_manufacture_country', true); ?></div>
+							id="dhl_manufacture_country"><?php echo esc_html(get_post_meta($post_id, '_dhl_manufacture_country', true)); ?></div>
 					</div>
 					<?php
 

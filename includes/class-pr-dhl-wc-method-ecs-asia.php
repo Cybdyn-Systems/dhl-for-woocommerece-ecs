@@ -91,6 +91,8 @@ if (!class_exists('PR_DHL_WC_Method_eCS_Asia')) :
 				$dhl_obj = PR_DHL()->get_dhl_factory();
 				$select_dhl_product_int = $dhl_obj->get_dhl_products_international();
 				$select_dhl_product_dom = $dhl_obj->get_dhl_products_domestic();
+				// Returns go from the customer to the shop, so they can never be the default
+				unset($select_dhl_product_dom['PDR']);
 				$select_dhl_duties = $dhl_obj->get_dhl_duties();
 
 				$select_dhl_tax_id_types = array(
@@ -152,7 +154,7 @@ if (!class_exists('PR_DHL_WC_Method_eCS_Asia')) :
 				'dhl_prefix' => array(
 					'title' => __('Customer Prefix', 'dhl-for-woocommerce'),
 					'type' => 'text',
-					'description' => __('The package prefix is added to identify the package is coming from your shop. This value is limited to 5 charaters.', 'dhl-for-woocommerce'),
+					'description' => __('The package prefix is added to identify the package is coming from your shop. DHL provides this value and requires it in every shipment ID. It is limited to 5 characters: letters, numbers and ~ _ . :', 'dhl-for-woocommerce'),
 					'desc_tip' => true,
 					'default' => '',
 					'placeholder' => '',
@@ -231,6 +233,14 @@ if (!class_exists('PR_DHL_WC_Method_eCS_Asia')) :
 					'description' => __('Please, tick here if you want "Open Box" service to be checked by default.', 'dhl-for-woocommerce'),
 					'desc_tip' => true,
 				),
+				'dhl_use_manifest' => array(
+					'title' => __('Own Labels (Manifest)', 'dhl-for-woocommerce'),
+					'type' => 'checkbox',
+					'label' => __('My shop prints its own DHL labels', 'dhl-for-woocommerce'),
+					'default' => 'no',
+					'description' => __('Only tick this if DHL has certified your shop to print its own labels. It adds the "DHL Send Manifest" bulk action, which sends the shipment details to DHL without getting labels.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+				),
 				'dhl_tracking_note' => array(
 					'title' => __('Tracking Note', 'dhl-for-woocommerce'),
 					'type' => 'checkbox',
@@ -287,7 +297,7 @@ if (!class_exists('PR_DHL_WC_Method_eCS_Asia')) :
 					'title' => __('Debug Log', 'dhl-for-woocommerce'),
 					'type' => 'checkbox',
 					'label' => __('Enable logging', 'dhl-for-woocommerce'),
-					'default' => 'yes',
+					'default' => 'no',
 					'description' => sprintf(__('A log file containing the communication to the DHL server will be maintained if this option is checked. This can be used in case of technical issues and can be found %shere%s.', 'dhl-for-woocommerce'), '<a href="' . $log_path . '" target = "_blank">', '</a>')
 				),
 				'dhl_shipper' => array(
@@ -398,6 +408,108 @@ if (!class_exists('PR_DHL_WC_Method_eCS_Asia')) :
 					'default' => ''
 				),
 			);
+
+			if (isset($dhl_obj) && PR_DHL()->get_base_country() === 'IN') {
+				$this->form_fields += $this->get_india_form_fields($dhl_obj);
+			}
+		}
+
+		/**
+		 * Retrieves the settings that DHL only needs for exports from India.
+		 *
+		 * @param PR_DHL_API_eCS_Asia $dhl_obj The DHL object.
+		 *
+		 * @return array
+		 */
+		protected function get_india_form_fields($dhl_obj)
+		{
+			return array(
+				'dhl_india' => array(
+					'title' => __('Exports from India', 'dhl-for-woocommerce'),
+					'type' => 'title',
+					'description' => __('These details are sent to DHL with international shipments. Ask DHL which of them your account needs.', 'dhl-for-woocommerce'),
+				),
+				'dhl_india_gstin' => array(
+					'title' => __('GSTIN', 'dhl-for-woocommerce'),
+					'type' => 'text',
+					'default' => '',
+					'custom_attributes' => array('maxlength' => '15')
+				),
+				'dhl_india_iec' => array(
+					'title' => __('IEC Number', 'dhl-for-woocommerce'),
+					'type' => 'text',
+					'description' => __('Your Importer Exporter Code.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+					'default' => '',
+					'custom_attributes' => array('maxlength' => '20')
+				),
+				'dhl_india_bank_ad_code' => array(
+					'title' => __('Bank AD Code', 'dhl-for-woocommerce'),
+					'type' => 'text',
+					'description' => __('The Authorised Dealer code of your bank.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+					'default' => '',
+					'custom_attributes' => array('maxlength' => '20')
+				),
+				'dhl_india_bank_account' => array(
+					'title' => __('Bank Account Number', 'dhl-for-woocommerce'),
+					'type' => 'text',
+					'default' => '',
+					'custom_attributes' => array('maxlength' => '30')
+				),
+				'dhl_india_bank_ifsc' => array(
+					'title' => __('Bank IFSC', 'dhl-for-woocommerce'),
+					'type' => 'text',
+					'default' => '',
+					'custom_attributes' => array('maxlength' => '30')
+				),
+				'dhl_india_export_reason' => array(
+					'title' => __('Reason of Export', 'dhl-for-woocommerce'),
+					'type' => 'select',
+					'description' => __('The default for new labels. It also decides whether a shipment is CSB-IV or CSB-V. You can change it in each order.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+					'options' => $dhl_obj->get_dhl_export_reasons(),
+					'class' => 'wc-enhanced-select',
+					'default' => 'none'
+				),
+				'dhl_india_igst_status' => array(
+					'title' => __('IGST Payment Status', 'dhl-for-woocommerce'),
+					'type' => 'select',
+					'description' => __('Needed for CSB-V and e-waybill shipments.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+					'options' => $dhl_obj->get_dhl_igst_statuses(),
+					'class' => 'wc-enhanced-select',
+					'default' => ''
+				),
+				'dhl_india_igst_rate' => array(
+					'title' => __('IGST Rate (%)', 'dhl-for-woocommerce'),
+					'type' => 'decimal',
+					'description' => __('Used for products without an IGST rate of their own.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+					'default' => ''
+				),
+				'dhl_india_terms_of_invoice' => array(
+					'title' => __('Terms of Invoice', 'dhl-for-woocommerce'),
+					'type' => 'text',
+					'description' => __('Needed for CSB-V shipments, 3 to 25 characters.', 'dhl-for-woocommerce'),
+					'desc_tip' => true,
+					'default' => '',
+					'custom_attributes' => array('maxlength' => '25')
+				),
+				'dhl_india_reverse_charge' => array(
+					'title' => __('Reverse Charge', 'dhl-for-woocommerce'),
+					'type' => 'checkbox',
+					'label' => __('Reverse charge applies to CSB-V shipments', 'dhl-for-woocommerce'),
+					'default' => 'no'
+				),
+				'dhl_india_ewaybill' => array(
+					'title' => __('E-Waybill', 'dhl-for-woocommerce'),
+					'type' => 'checkbox',
+					'label' => __('Send the CGST, SGST, IGST and cess amounts of each product', 'dhl-for-woocommerce'),
+					'default' => 'no',
+					'description' => __('Tick here if DHL made your account eligible for e-waybills. IGST and cess are calculated from the rates if the IGST Payment Status is "Export Against Payment of IGST", otherwise all amounts are zero.', 'dhl-for-woocommerce'),
+				),
+			);
 		}
 
 		public function admin_options()
@@ -486,6 +598,25 @@ if (!class_exists('PR_DHL_WC_Method_eCS_Asia')) :
 				$dhl_obj->dhl_validate_field('pickup', $value);
 			} catch (Exception $e) {
 				echo $this->get_message(__('Pickup Account Number: ', 'dhl-for-woocommerce') . $e->getMessage());
+				throw $e;
+			}
+
+			return $value;
+		}
+
+		/**
+		 * Validate the customer prefix field
+		 * @see validate_settings_fields()
+		 */
+		public function validate_dhl_prefix_field($key, $value)
+		{
+			$value = $this->validate_text_field($key, $value);
+
+			try {
+
+				\PR\DHL\REST_API\DHL_eCS_Asia\Item_Info::validate_prefix($value);
+			} catch (Exception $e) {
+				echo $this->get_message($e->getMessage());
 				throw $e;
 			}
 

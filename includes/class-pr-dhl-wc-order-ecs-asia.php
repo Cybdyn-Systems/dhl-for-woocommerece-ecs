@@ -20,6 +20,23 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 		protected $carrier = 'DHL eCS Asia';
 
 		/**
+		 * The order data about a manifest that DHL has not confirmed: the shipment ID and when it was sent.
+		 */
+		const MANIFEST_REQUEST_META = '_pr_shipment_dhl_manifest_request';
+
+		/**
+		 * The most shipments that DHL accepts in one manifest.
+		 */
+		const MAX_MANIFEST_SHIPMENTS = 100;
+
+		/**
+		 * The page for booking pickups.
+		 *
+		 * @var PR_DHL_WC_Pickup
+		 */
+		protected $pickup;
+
+		/**
 		 * The endpoint for download close out labels.
 		 *
 		 * @since [*next-version*]
@@ -47,9 +64,20 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 			add_action('init', array($this, 'add_download_close_out_endpoint'));
 			add_action('parse_query', array($this, 'process_download_close_out'));
 
+			// The export invoice download
+			add_action('admin_post_pr_dhl_export_invoice', array($this, 'process_download_export_invoice'));
+
 			// Order page metabox actions
 			add_action('wp_ajax_wc_shipment_dhl_check_incoterm_tax_id', array($this, 'check_incoterm_tax_id_ajax'));
 			add_action('wp_ajax_wc_shipment_dhl_check_order_country_show_tax_id', array($this, 'check_shipping_country_show_tax_id_ajax'));
+			add_action('wp_ajax_wc_shipment_dhl_reprint_label', array($this, 'reprint_label_ajax'));
+			add_action('wp_ajax_wc_shipment_dhl_edit_label', array($this, 'edit_label_ajax'));
+			add_action('wp_ajax_wc_shipment_dhl_track', array($this, 'track_shipment_ajax'));
+			add_action('wp_ajax_wc_shipment_dhl_discard_manifest', array($this, 'discard_manifest_ajax'));
+
+			// Pickups
+			add_action('admin_post_pr_dhl_pickup_file', array($this, 'process_download_pickup_file'));
+			$this->pickup = new PR_DHL_WC_Pickup($this);
 		}
 
 		public function add_download_close_out_endpoint()
@@ -96,12 +124,17 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 
 				if ($this->is_cod_payment_method($order_id)) {
 
+					// Browsers don't send an unticked box. This sends "no" instead, so that it is not mistaken for a box
+					// that was never shown.
+					echo '<input type="hidden" name="pr_dhl_is_cod" value="no" ' . esc_attr($is_disabled) . ' />';
+
 					woocommerce_wp_checkbox(array(
 						'id' => 'pr_dhl_is_cod',
 						'label' => __('COD Enabled:', 'dhl-for-woocommerce'),
 						'placeholder' => '',
 						'description' => '',
-						'value' => isset($dhl_label_items['pr_dhl_is_cod']) ? $dhl_label_items['pr_dhl_is_cod'] : 'yes',
+						// It is empty when the order was saved while this box was not shown
+						'value' => !empty($dhl_label_items['pr_dhl_is_cod']) ? $dhl_label_items['pr_dhl_is_cod'] : 'yes',
 						'custom_attributes' => array($is_disabled => $is_disabled)
 					));
 				}
@@ -165,7 +198,106 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 					'value' => isset($dhl_label_items['pr_dhl_tax_id']) ? $dhl_label_items['pr_dhl_tax_id'] : $this->shipping_dhl_settings['dhl_shipper_tax_id'],
 					'custom_attributes' => array($is_disabled => $is_disabled)
 				));
+
+				if ($this->is_india_export($order_id)) {
+					$this->india_meta_box_fields($order_id, $is_disabled, $dhl_label_items, $dhl_obj);
+				}
 			}
+		}
+
+		/**
+		 * Shows the order fields that DHL only has for exports from India.
+		 *
+		 * @param int $order_id Order ID
+		 * @param string $is_disabled "disabled" if the order has a label
+		 * @param array $dhl_label_items The saved fields
+		 * @param PR_DHL_API_eCS_Asia $dhl_obj The DHL object
+		 */
+		protected function india_meta_box_fields($order_id, $is_disabled, $dhl_label_items, $dhl_obj)
+		{
+			$info = $this->get_india_order_info($order_id, $dhl_label_items);
+
+			woocommerce_wp_select(array(
+				'id' => 'pr_dhl_export_reason',
+				'label' => __('Reason of Export:', 'dhl-for-woocommerce'),
+				'description' => '',
+				'value' => $info['export_reason'],
+				'options' => $dhl_obj->get_dhl_export_reasons(),
+				'custom_attributes' => array($is_disabled => $is_disabled)
+			));
+
+			woocommerce_wp_text_input(array(
+				'id' => 'pr_dhl_invoice_number',
+				'label' => __('Invoice Number (sent with the reason of export):', 'dhl-for-woocommerce'),
+				'placeholder' => '',
+				'description' => '',
+				'value' => $info['invoice_number'],
+				'custom_attributes' => array($is_disabled => $is_disabled, 'maxlength' => '20')
+			));
+
+			woocommerce_wp_text_input(array(
+				'id' => 'pr_dhl_invoice_date',
+				'type' => 'date',
+				'label' => __('Invoice Date:', 'dhl-for-woocommerce'),
+				'placeholder' => '',
+				'description' => '',
+				'value' => $info['invoice_date'],
+				'custom_attributes' => array($is_disabled => $is_disabled)
+			));
+
+			// Subscription renewals get a copy of the saved fields, but they need an invoice of their own
+			woocommerce_wp_hidden_input(array(
+				'id' => 'pr_dhl_invoice_order_id',
+				'value' => $order_id
+			));
+		}
+
+		/**
+		 * Checks whether an order is sent from India to another country.
+		 *
+		 * @param int $order_id Order ID
+		 *
+		 * @return bool
+		 */
+		protected function is_india_export($order_id)
+		{
+			return PR_DHL()->get_base_country() === 'IN' && $this->is_crossborder_shipment($order_id);
+		}
+
+		/**
+		 * Retrieves the order fields for exports from India, with the defaults for the fields that are empty.
+		 *
+		 * @param int $order_id Order ID
+		 * @param array $dhl_label_items The saved fields
+		 *
+		 * @return array
+		 */
+		protected function get_india_order_info($order_id, $dhl_label_items)
+		{
+			$order = wc_get_order($order_id);
+			$created = $order->get_date_created();
+
+			$info = array(
+				'export_reason' => $this->shipping_dhl_settings['dhl_india_export_reason'] ?? '',
+				'invoice_number' => (string)$order->get_order_number(),
+				'invoice_date' => is_object($created) ? $created->date('Y-m-d') : '',
+			);
+
+			if ($info['export_reason'] === '') {
+				$info['export_reason'] = 'none';
+			}
+
+			$is_own_invoice = ($dhl_label_items['pr_dhl_invoice_order_id'] ?? '') == $order_id;
+
+			foreach (array_keys($info) as $key) {
+				$saved = $dhl_label_items['pr_dhl_' . $key] ?? '';
+
+				if ($saved !== '' && ($key === 'export_reason' || $is_own_invoice)) {
+					$info[$key] = $saved;
+				}
+			}
+
+			return $info;
 		}
 
 		function check_incoterm_tax_id_ajax()
@@ -173,12 +305,16 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 
 			$order_id = wc_clean($_POST['order_id']);
 			$incoterm = wc_clean($_POST['incoterm']);
+			$tax_id_type = wc_clean($_POST['tax_id_type'] ?? '');
 
 			if (
 				$incoterm == 'DDU' &&
 				($this->is_crossborder_shipment_europe($order_id) || $this->is_crossborder_shipment_great_britain($order_id))
 			) {
-				wp_send_json(array('hide_tax_id' => true, 'hide_tax_type' => true));
+				// The PAN of a shop in India does not depend on who pays the duties, so it can always be selected there
+				$is_india = PR_DHL()->get_base_country() === 'IN';
+
+				wp_send_json(array('hide_tax_id' => !$is_india || $tax_id_type !== '5', 'hide_tax_type' => !$is_india));
 			} else {
 				wp_send_json(array('hide_tax_id' => false, 'hide_tax_type' => false));
 			}
@@ -247,7 +383,7 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 		public function get_additional_meta_ids()
 		{
 
-			return array('pr_dhl_duties', 'pr_dhl_description', 'pr_dhl_is_cod', 'pr_dhl_additional_insurance', 'pr_dhl_insurance_value', 'pr_dhl_obox_service', 'pr_dhl_tax_id_type', 'pr_dhl_tax_id');
+			return array('pr_dhl_duties', 'pr_dhl_description', 'pr_dhl_is_cod', 'pr_dhl_additional_insurance', 'pr_dhl_insurance_value', 'pr_dhl_obox_service', 'pr_dhl_tax_id_type', 'pr_dhl_tax_id', 'pr_dhl_export_reason', 'pr_dhl_invoice_number', 'pr_dhl_invoice_date', 'pr_dhl_invoice_order_id');
 		}
 
 		protected function get_tracking_url()
@@ -326,16 +462,27 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 			$args['dhl_settings']['label_layout'] = $this->shipping_dhl_settings['dhl_label_layout'];
 
 			// Get DHL Pickup Address.
-			$args['dhl_settings']['dhl_contact_name'] = $this->shipping_dhl_settings['dhl_contact_name'];
-			$args['dhl_settings']['dhl_address_1'] = $this->shipping_dhl_settings['dhl_shipper_address_1'];
-			$args['dhl_settings']['dhl_address_2'] = $this->shipping_dhl_settings['dhl_shipper_address_2'];
-			$args['dhl_settings']['dhl_city'] = $this->shipping_dhl_settings['dhl_shipper_address_city'];
-			$args['dhl_settings']['dhl_state'] = $this->shipping_dhl_settings['dhl_shipper_address_state'];
-			$args['dhl_settings']['dhl_district'] = $this->shipping_dhl_settings['dhl_shipper_address_district'];
+			// WooCommerce saves "&" in settings as "&amp;"
+			$args['dhl_settings']['dhl_contact_name'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_contact_name'] ?? '', ENT_NOQUOTES);
+			$args['dhl_settings']['dhl_company'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_shipper_company'] ?? '', ENT_NOQUOTES);
+			$args['dhl_settings']['dhl_address_1'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_shipper_address_1'] ?? '', ENT_NOQUOTES);
+			$args['dhl_settings']['dhl_address_2'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_shipper_address_2'] ?? '', ENT_NOQUOTES);
+			$args['dhl_settings']['dhl_city'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_shipper_address_city'] ?? '', ENT_NOQUOTES);
+			$args['dhl_settings']['dhl_state'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_shipper_address_state'] ?? '', ENT_NOQUOTES);
+			$args['dhl_settings']['dhl_district'] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_shipper_address_district'] ?? '', ENT_NOQUOTES);
 			$args['dhl_settings']['dhl_country'] = $this->shipping_dhl_settings['dhl_shipper_address_country'];
 			$args['dhl_settings']['dhl_postcode'] = $this->shipping_dhl_settings['dhl_shipper_address_postcode'];
 			$args['dhl_settings']['dhl_phone'] = $this->shipping_dhl_settings['dhl_phone'];
 			$args['dhl_settings']['dhl_email'] = $this->shipping_dhl_settings['dhl_email'];
+
+			if ($this->is_india_export($order_id)) {
+
+				foreach (array('gstin', 'iec', 'bank_ad_code', 'bank_account', 'bank_ifsc', 'igst_status', 'igst_rate', 'reverse_charge', 'terms_of_invoice', 'ewaybill') as $key) {
+					$args['dhl_settings']['india'][$key] = wp_specialchars_decode($this->shipping_dhl_settings['dhl_india_' . $key] ?? '', ENT_NOQUOTES);
+				}
+
+				$args['order_details']['india'] = $this->get_india_order_info($order_id, $dhl_label_items);
+			}
 
 			// Get package prefix
 			$args['order_details']['prefix'] = $this->shipping_dhl_settings['dhl_prefix'];
@@ -363,7 +510,8 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				$args['order_details']['duties'] = $dhl_label_items['pr_dhl_duties'];
 			}
 
-			if (!empty($dhl_label_items['pr_dhl_is_cod'])) {
+			// Cash on delivery is only offered for domestic orders
+			if (!empty($dhl_label_items['pr_dhl_is_cod']) && $this->is_shipping_domestic($order_id)) {
 				$args['order_details']['is_cod'] = $dhl_label_items['pr_dhl_is_cod'];
 			}
 
@@ -417,15 +565,28 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 
 			if (!empty($dangerous_goods)) {
 
-				if (isset($args['order_details']['dangerous_goods'])) {
+				$new_item['dangerous_goods'] = $dangerous_goods;
+
+				// "00" means no batteries, so it must never replace the code of a product that does have them
+				if (empty($args['order_details']['dangerous_goods']) || $args['order_details']['dangerous_goods'] === '00') {
+					$args['order_details']['dangerous_goods'] = $dangerous_goods;
+				} elseif ($dangerous_goods !== '00') {
 					// if more than one item id DG, make sure to take the minimum value
 					$args['order_details']['dangerous_goods'] = min($args['order_details']['dangerous_goods'], $dangerous_goods);
-				} else {
-					$args['order_details']['dangerous_goods'] = $dangerous_goods;
 				}
 			}
 
 			$new_item['item_export'] = get_post_meta($product_id, '_dhl_export_description', true);
+
+			foreach (array('name', 'address_1', 'address_2', 'city', 'state', 'postcode', 'phone', 'email') as $key) {
+				$new_item['manufacturer'][$key] = get_post_meta($product_id, '_dhl_manufacturer_' . $key, true);
+			}
+
+			if (PR_DHL()->get_base_country() === 'IN') {
+				foreach (array('igst_rate', 'cess_rate', 'under_3c', 'meis') as $key) {
+					$new_item[$key] = get_post_meta($product_id, '_dhl_' . $key, true);
+				}
+			}
 
 			return $new_item;
 		}
@@ -447,8 +608,9 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				$dhl_label_items['pr_dhl_duties'] = $this->shipping_dhl_settings['dhl_duties_default'];
 			}
 
-			if (empty($dhl_label_items['pr_dhl_is_cod'])) {
-				$dhl_label_items['pr_dhl_is_cod'] = $this->is_cod_payment_method($order_id) ? 'yes' : 'no';
+			// Without cash on delivery this stays empty, because "no" means that the box was unticked
+			if (empty($dhl_label_items['pr_dhl_is_cod']) && $this->is_cod_payment_method($order_id)) {
+				$dhl_label_items['pr_dhl_is_cod'] = 'yes';
 			}
 
 			$settings_default_ids = array(
@@ -576,10 +738,15 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				return '';
 			}
 
+			// The shop printed this label itself
+			if (!empty($label_tracking_info['manifested'])) {
+				return '';
+			}
+
 			// If no 'label_path' isset but a 'label_url' is set them return it...
 			// ... this indicates an old download style label!
 			if (isset($label_tracking_info['label_url'])) {
-				return $label_tracking_info['label_url'];
+				return esc_url_raw($label_tracking_info['label_url']);
 			}
 
 			// Override URL with our solution's download label endpoint:
@@ -617,6 +784,14 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				'pr_dhl_closeout_selected' => __('DHL Close Out Selected', 'dhl-for-woocommerce')
 			);
 
+			if (!empty(PR_DHL_WC_Pickup::get_types())) {
+				$shop_manager_actions['pr_dhl_request_pickup'] = __('DHL Request Pickup', 'dhl-for-woocommerce');
+			}
+
+			if (isset($this->shipping_dhl_settings['dhl_use_manifest']) && $this->shipping_dhl_settings['dhl_use_manifest'] === 'yes') {
+				$shop_manager_actions['pr_dhl_send_manifest'] = __('DHL Send Manifest', 'dhl-for-woocommerce');
+			}
+
 			return $shop_manager_actions;
 		}
 
@@ -644,11 +819,336 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 						if (empty($label_tracking_info)) {
 							return __('One or more orders do not have a DHL label created, please ensure all DHL labels are created for each order before creating a handoff document.', 'dhl-for-woocommerce');
 						}
+
+						// A manifest closes out the shipments too
+						if (!empty($label_tracking_info['manifested'])) {
+							return __('One or more orders were already handed over to DHL with a manifest.', 'dhl-for-woocommerce');
+						}
 					}
 				}
+			} elseif ('pr_dhl_request_pickup' === $action) {
+
+				if ($orders_count < 1) {
+					return __('No orders selected for the DHL bulk action, please select orders before performing the DHL action.', 'dhl-for-woocommerce');
+				}
+
+				return $this->pickup->validate_orders($order_ids);
+
+			} elseif ('pr_dhl_send_manifest' === $action) {
+				return $this->validate_manifest_orders($order_ids);
 			}
 
 			return '';
+		}
+
+		/**
+		 * Checks whether a selection of orders can be sent to DHL in one manifest.
+		 *
+		 * @param int[] $order_ids The order IDs.
+		 *
+		 * @return string The error, empty if there is none.
+		 */
+		protected function validate_manifest_orders($order_ids)
+		{
+			$orders_count = count($order_ids);
+
+			if ($orders_count < 1) {
+				return __('No orders selected for the DHL bulk action, please select orders before performing the DHL action.', 'dhl-for-woocommerce');
+			}
+
+			if ($orders_count > self::MAX_MANIFEST_SHIPMENTS) {
+				return sprintf(__('DHL accepts at most %d orders in one manifest. Please select fewer orders.', 'dhl-for-woocommerce'), self::MAX_MANIFEST_SHIPMENTS);
+			}
+
+			$crossborder_count = 0;
+
+			foreach ($order_ids as $order_id) {
+
+				if (!empty($this->get_dhl_label_tracking($order_id))) {
+					return __('One or more orders already have a DHL shipment. Only send a manifest for orders without one.', 'dhl-for-woocommerce');
+				}
+
+				if ($this->is_crossborder_shipment($order_id)) {
+					++$crossborder_count;
+				}
+			}
+
+			if ($crossborder_count > 0 && $crossborder_count < $orders_count) {
+				return __('Please send the manifest for domestic and international orders separately.', 'dhl-for-woocommerce');
+			}
+
+			return '';
+		}
+
+		/**
+		 * Sends the details of shipments to DHL that the shop prints the labels for itself.
+		 *
+		 * @param int[] $order_ids The order IDs.
+		 *
+		 * @return array The messages to show.
+		 */
+		protected function process_manifest($order_ids)
+		{
+			$array_messages = array();
+			$item_infos = array();
+			$shipment_ids = array();
+			$unconfirmed = array();
+			$earlier_ids = array();
+			$shop_address = array();
+			$dhl_obj = PR_DHL()->get_dhl_factory();
+
+			foreach ($order_ids as $order_id) {
+				try {
+					$request = get_post_meta($order_id, self::MANIFEST_REQUEST_META, true);
+
+					if (!empty($request['busy_since']) && time() - $request['busy_since'] < 90) {
+						throw new Exception(__('A manifest is being sent for this order right now. Please wait a moment.', 'dhl-for-woocommerce'));
+					}
+
+					$this->save_default_dhl_label_items($order_id);
+					$args = $this->get_bulk_settings_override($this->get_label_args($order_id));
+
+					// Allow third parties to modify the args to the DHL APIs
+					$args = apply_filters('pr_shipping_dhl_label_args', $args, $order_id);
+					$item_info = $dhl_obj->get_manifest_item($args);
+
+					if (!empty($request['shipment_id'])) {
+						// DHL may know this ID already, so a new one could create the shipment twice
+						$shipment_id = $request['shipment_id'];
+						$unconfirmed[$order_id] = true;
+					} else {
+						// Allow third parties to use the ID that is on the label they print
+						$shipment_id = (string)apply_filters('pr_shipping_dhl_manifest_shipment_id', $dhl_obj->get_new_shipment_id($item_info), $order_id);
+					}
+
+					if ($shipment_id === '' || isset($item_infos[$shipment_id])) {
+						throw new Exception(__('The shipment ID is empty or the same as that of another order.', 'dhl-for-woocommerce'));
+					}
+
+					// The same for all orders, but nothing can be sent without it
+					$shop_address = $item_info->get_shop_address($args['dhl_settings']);
+
+					$item_infos[$shipment_id] = $item_info;
+					$shipment_ids[$order_id] = $shipment_id;
+				} catch (Exception $e) {
+					$array_messages[] = array(
+						'message' => sprintf(__('Order #%1$s: %2$s', 'dhl-for-woocommerce'), wc_get_order($order_id)->get_order_number(), $e->getMessage()),
+						'type' => 'error',
+					);
+				}
+			}
+
+			// DHL accepts all shipments of a manifest or none of them
+			if (!empty($array_messages)) {
+				$array_messages[] = array(
+					'message' => __('The manifest was not sent. Please correct the errors above, or leave those orders out.', 'dhl-for-woocommerce'),
+					'type' => 'error',
+				);
+
+				return $array_messages;
+			}
+
+			// Save the IDs before sending them. If the answer gets lost, then DHL may still have the shipments.
+			foreach ($shipment_ids as $order_id => $shipment_id) {
+				update_post_meta($order_id, self::MANIFEST_REQUEST_META, array('shipment_id' => $shipment_id, 'busy_since' => time()));
+			}
+
+			// No label can be created for these orders anymore, but that can have happened since the checks above
+			foreach ($shipment_ids as $order_id => $shipment_id) {
+				try {
+					wp_cache_delete($order_id, 'post_meta');
+
+					if (!empty($this->get_dhl_label_tracking($order_id))) {
+						throw new Exception(__('This order already has a DHL label. Please reload the page.', 'dhl-for-woocommerce'));
+					}
+
+					// A label request that got no answer can have left a shipment at DHL
+					$earlier_ids[$order_id] = $dhl_obj->delete_earlier_shipments($order_id);
+				} catch (Exception $e) {
+
+					foreach ($shipment_ids as $id => $sent_id) {
+						$this->close_manifest_request($id, $sent_id, !isset($unconfirmed[$id]));
+					}
+
+					return array(
+						array(
+							'message' => sprintf(__('Order #%1$s: %2$s', 'dhl-for-woocommerce'), wc_get_order($order_id)->get_order_number(), $e->getMessage()),
+							'type' => 'error',
+						),
+						array(
+							'message' => __('The manifest was not sent. Please correct the errors above, or leave those orders out.', 'dhl-for-woocommerce'),
+							'type' => 'error',
+						),
+					);
+				}
+			}
+
+			// Deleting shipments can have taken a while
+			foreach ($shipment_ids as $order_id => $shipment_id) {
+				update_post_meta($order_id, self::MANIFEST_REQUEST_META, array('shipment_id' => $shipment_id, 'busy_since' => time()));
+			}
+
+			try {
+				$manifest = $dhl_obj->send_manifest($item_infos, $shop_address);
+			} catch (Exception $e) {
+
+				$is_refused = $e->getCode() === PR\DHL\REST_API\DHL_eCS_Asia\Client::ERROR_REFUSED;
+
+				foreach ($shipment_ids as $order_id => $shipment_id) {
+					$this->close_manifest_request($order_id, $shipment_id, $is_refused && !isset($unconfirmed[$order_id]));
+				}
+
+				$array_messages[] = array('message' => $e->getMessage(), 'type' => 'error');
+
+				if (!$is_refused || !empty($unconfirmed)) {
+					$array_messages[] = $this->get_open_manifest_message($is_refused ? array_intersect_key($shipment_ids, $unconfirmed) : $shipment_ids);
+				}
+
+				return $array_messages;
+			}
+
+			$handover_id = isset($manifest['handover_id']) ? (string)$manifest['handover_id'] : '';
+			$sent_count = 0;
+			$open_ids = array();
+
+			foreach ($shipment_ids as $order_id => $shipment_id) {
+
+				$order = wc_get_order($order_id);
+
+				if (isset($manifest['failed'][$shipment_id])) {
+
+					if (isset($unconfirmed[$order_id]) || isset($manifest['unconfirmed'][$shipment_id])) {
+						$open_ids[] = $shipment_id;
+						$this->close_manifest_request($order_id, $shipment_id, false);
+					} else {
+						$this->close_manifest_request($order_id, $shipment_id, true);
+					}
+
+					$array_messages[] = array(
+						'message' => sprintf(
+							__('Order #%1$s: %2$s', 'dhl-for-woocommerce'),
+							$order->get_order_number(),
+							esc_html($manifest['failed'][$shipment_id])
+						),
+						'type' => 'error',
+					);
+					continue;
+				}
+
+				$this->save_dhl_label_tracking($order_id, array(
+					'label_path' => '',
+					'shipment_id' => $shipment_id,
+					'tracking_number' => $shipment_id,
+					'tracking_status' => '',
+					'manifested' => true,
+					'closed_out' => true,
+					'handover_id' => $handover_id,
+				));
+				delete_post_meta($order_id, self::MANIFEST_REQUEST_META);
+
+				if (isset($manifest['file_info'])) {
+					update_post_meta($order_id, '_pr_shipment_dhl_handover_note', 1);
+				}
+
+				if (isset($manifest['routing'][$shipment_id])) {
+					$order->add_order_note(sprintf(
+						__('DHL routing codes for the label (depot / primary sort / secondary sort): %s', 'dhl-for-woocommerce'),
+						esc_html($manifest['routing'][$shipment_id])
+					));
+				}
+
+				$dhl_obj->add_earlier_shipments_note($order_id, $earlier_ids[$order_id]);
+				$order->add_order_note($this->get_tracking_note($order_id), empty($this->get_tracking_note_type()) ? 0 : 1, true);
+				++$sent_count;
+
+				do_action('pr_shipping_dhl_manifest_sent', $order_id);
+			}
+
+			if (!empty($open_ids)) {
+				$array_messages[] = $this->get_open_manifest_message($open_ids);
+			}
+
+			foreach ($manifest['warnings'] as $warning) {
+				$array_messages[] = array(
+					'message' => sprintf(__('DHL gave a warning: %s', 'dhl-for-woocommerce'), esc_html($warning)),
+					'type' => 'warning',
+				);
+			}
+
+			if ($sent_count > 0) {
+
+				$message = sprintf(__('DHL has accepted the manifest for %1$d order(s). Handover ID: %2$s', 'dhl-for-woocommerce'), $sent_count, esc_html($handover_id));
+
+				if (isset($manifest['file_info'])) {
+					$message .= sprintf(
+						' - <a href="%1$s" target="_blank">%2$s</a>',
+						esc_url($this->generate_download_url('/' . self::DHL_DOWNLOAD_CLOSE_OUT_ENDPOINT . '/' . $handover_id)),
+						esc_html__('Download Handover Note', 'dhl-for-woocommerce')
+					);
+				}
+
+				$array_messages[] = array('message' => $message, 'type' => 'success');
+			}
+
+			return $array_messages;
+		}
+
+		/**
+		 * Builds the warning about shipments that DHL may have, although it did not confirm them.
+		 *
+		 * @param string[] $shipment_ids The shipment IDs.
+		 *
+		 * @return array The message to show.
+		 */
+		protected function get_open_manifest_message($shipment_ids)
+		{
+			return array(
+				'message' => sprintf(
+					__('DHL may already have these shipments: %s. Sending the manifest again uses the same IDs. If DHL says that they exist, then please ask DHL to confirm them.', 'dhl-for-woocommerce'),
+					esc_html(implode(', ', $shipment_ids))
+				),
+				'type' => 'warning',
+			);
+		}
+
+		/**
+		 * Ends a manifest request of an order that DHL did not accept.
+		 *
+		 * @param int $order_id Order ID
+		 * @param string $shipment_id The shipment ID that was sent.
+		 * @param bool $is_unknown_to_dhl Whether it is certain that DHL does not have the shipment.
+		 *
+		 * @return void
+		 */
+		protected function close_manifest_request($order_id, $shipment_id, $is_unknown_to_dhl)
+		{
+			if ($is_unknown_to_dhl) {
+				delete_post_meta($order_id, self::MANIFEST_REQUEST_META);
+			} else {
+				update_post_meta($order_id, self::MANIFEST_REQUEST_META, array('shipment_id' => $shipment_id));
+			}
+		}
+
+		/**
+		 * {@inheritdoc}
+		 */
+		public function delete_dhl_label_tracking($order_id)
+		{
+			// Without its shipment, the order was not handed over either
+			delete_post_meta($order_id, '_pr_shipment_dhl_handover_note');
+
+			parent::delete_dhl_label_tracking($order_id);
+		}
+
+		/**
+		 * {@inheritdoc}
+		 */
+		public function save_dhl_label_tracking($order_id, $tracking_items)
+		{
+			// Versions before 2.0.0 left this mark behind when they deleted a label. A new shipment is not handed over yet.
+			delete_post_meta($order_id, '_pr_shipment_dhl_handover_note');
+
+			parent::save_dhl_label_tracking($order_id, $tracking_items);
 		}
 
 		public function process_bulk_actions($action, $order_ids, $orders_count, $dhl_force_product = false, $is_force_product_dom = false)
@@ -680,19 +1180,46 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				try {
 					$closeout = $instance->close_out_shipment();
 
-					if (!isset($closeout['handover_id'])) {
-						throw new Exception(__('Cannot get Handover ID!', 'dhl-for-woocommerce'));
+					foreach ($closeout['failed'] as $shipment_id => $reason) {
+						array_push(
+							$array_messages,
+							array(
+								'message' => sprintf(
+									__('Shipment %1$s was not closed out: %2$s', 'dhl-for-woocommerce'),
+									esc_html($shipment_id),
+									esc_html($reason)
+								),
+								'type' => 'error',
+							)
+						);
+					}
+
+					foreach ($closeout['warnings'] as $warning) {
+						array_push(
+							$array_messages,
+							array(
+								'message' => sprintf(__('DHL gave a warning: %s', 'dhl-for-woocommerce'), esc_html($warning)),
+								'type' => 'warning',
+							)
+						);
+					}
+
+					if ($closeout['all_failed']) {
+						return $array_messages;
 					}
 
 					$message = '';
 
 					if (isset($closeout['message'])) {
-						$message .= $closeout['message'];
+						$message .= esc_html($closeout['message']);
 					}
 
+					$message .= (!empty($message)) ? ' - ' : '';
+
 					if (isset($closeout['handover_id'])) {
-						$message .= (!empty($message)) ? ' - ' : '';
 						$message .= 'Handover ID: ' . $closeout['handover_id'];
+					} else {
+						$message .= __('DHL did not return a handover ID.', 'dhl-for-woocommerce');
 					}
 
 					array_push(
@@ -725,18 +1252,58 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 							throw new Exception(__('Local shipment found! Please pick international shipment only.', 'dhl-for-woocommerce'));
 						}
 						$label_tracking_info = $this->get_dhl_label_tracking($order_id);
-						$shipment_ids[] = $label_tracking_info['shipment_id'];
+						$shipment_ids[$order_id] = $label_tracking_info['shipment_id'];
 					}
 
 					$closeout = $instance->close_out_shipment($shipment_ids);
 
-					if (!isset($closeout['handover_id'])) {
-						throw new Exception(__('Cannot get Handover ID!', 'dhl-for-woocommerce'));
+					$closed_order_ids = array();
+
+					// DHL can accept some of the shipments and refuse the others
+					foreach ($shipment_ids as $order_id => $shipment_id) {
+
+						if (!isset($closeout['failed'][$shipment_id])) {
+							$closed_order_ids[] = $order_id;
+							continue;
+						}
+
+						array_push(
+							$array_messages,
+							array(
+								'message' => sprintf(
+									__('Order #%1$s was not closed out: %2$s', 'dhl-for-woocommerce'),
+									wc_get_order($order_id)->get_order_number(),
+									esc_html($closeout['failed'][$shipment_id])
+								),
+								'type' => 'error',
+							)
+						);
+					}
+
+					foreach ($closeout['warnings'] as $warning) {
+						array_push(
+							$array_messages,
+							array(
+								'message' => sprintf(__('DHL gave a warning: %s', 'dhl-for-woocommerce'), esc_html($warning)),
+								'type' => 'warning',
+							)
+						);
+					}
+
+					if (empty($closed_order_ids)) {
+						return $array_messages;
+					}
+
+					foreach ($closed_order_ids as $order_id) {
+						$label_tracking_info = $this->get_dhl_label_tracking($order_id);
+						$label_tracking_info['closed_out'] = true;
+						$label_tracking_info['handover_id'] = isset($closeout['handover_id']) ? (string)$closeout['handover_id'] : '';
+						$this->update_dhl_label_tracking($order_id, $label_tracking_info);
 					}
 
 					if (isset($closeout['file_info']->url)) {
 
-						foreach ($order_ids as $order_id) {
+						foreach ($closed_order_ids as $order_id) {
 							// Add post meta to identify if added to handover or not
 							update_post_meta($order_id, '_pr_shipment_dhl_handover_note', 1);
 						}
@@ -748,13 +1315,14 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 							$label_url,
 							__('Download Closeout File', 'dhl-for-woocommerce') . ' ' . $closeout['handover_id']
 						);
-					} else {
+					} elseif (isset($closeout['handover_id'])) {
 						$manifest_text = __('Handover ID : ', 'dhl-for-woocommerce') . $closeout['handover_id'];
+					} else {
+						$manifest_text = __('DHL did not return a handover ID.', 'dhl-for-woocommerce');
 					}
 
 					$message = sprintf(
-						__('Finalized DHL Close Out - %2$s', 'dhl-for-woocommerce'),
-						$closeout['handover_id'],
+						__('Finalized DHL Close Out - %s', 'dhl-for-woocommerce'),
 						$manifest_text
 					);
 
@@ -774,6 +1342,10 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 						)
 					);
 				}
+			} elseif ('pr_dhl_request_pickup' === $action) {
+				$this->pickup->open_form($order_ids);
+			} elseif ('pr_dhl_send_manifest' === $action) {
+				$array_messages = array_merge($array_messages, $this->process_manifest($order_ids));
 			} elseif ('pr_dhl_handover' === $action) {
 				$redirect_url = admin_url('edit.php?post_type=shop_order');
 				$order_ids_hash = md5(json_encode($order_ids));
@@ -819,8 +1391,17 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				return;
 			}
 
-			$instance = PR_DHL()->get_dhl_factory();
-			$label_path = $instance->get_dhl_close_out_label_file_info($dhl_close_out_id)->path;
+			// This runs on public requests too, so only shop staff may go any further
+			if (!current_user_can('edit_shop_orders')) {
+				return;
+			}
+
+			// The ID becomes part of a file name, so never let it contain a path
+			$label_path = '';
+			if (is_string($dhl_close_out_id) && preg_match('/^[A-Za-z0-9._-]+\z/', $dhl_close_out_id)) {
+				$instance = PR_DHL()->get_dhl_factory();
+				$label_path = $instance->get_dhl_close_out_label_file_info($dhl_close_out_id)->path;
+			}
 
 			$array_messages = get_option('_pr_dhl_bulk_action_confirmation');
 			if (empty($array_messages) || !is_array($array_messages)) {
@@ -843,6 +1424,356 @@ if (!class_exists('PR_DHL_WC_Order_eCS_Asia')) :
 				wp_redirect(remove_query_arg(array('_wp_http_referer', '_wpnonce'), $redirect_url));
 				exit;
 			}
+		}
+
+		/**
+		 * {@inheritdoc}
+		 */
+		protected function get_label_tools($order_id)
+		{
+			$label_tracking_info = $this->get_dhl_label_tracking($order_id);
+
+			if (empty($label_tracking_info['shipment_id'])) {
+				return '';
+			}
+
+			$buttons = array('dhl-track-shipment' => __('Show Tracking', 'dhl-for-woocommerce'));
+
+			// The shop printed the label itself when there was a manifest
+			if (empty($label_tracking_info['manifested'])) {
+				$buttons['dhl-reprint-label'] = __('Reprint from DHL', 'dhl-for-woocommerce');
+
+				if ($this->get_edit_label_error($order_id, $label_tracking_info) === '') {
+					$buttons['dhl-edit-label'] = __('Edit Label', 'dhl-for-woocommerce');
+				}
+			}
+
+			$html = '<div id="dhl-label-tools">';
+
+			foreach ($buttons as $id => $text) {
+				$html .= sprintf('<button type="button" id="%1$s" class="button">%2$s</button> ', esc_attr($id), esc_html($text));
+			}
+
+			if (!empty($label_tracking_info['pickup'])) {
+				$html .= '<p>' . esc_html(sprintf(__('Pickup: %s', 'dhl-for-woocommerce'), $label_tracking_info['pickup'])) . '</p>';
+			}
+
+			return $html . '<div id="dhl-tracking-events"></div></div>';
+		}
+
+		/**
+		 * {@inheritdoc}
+		 */
+		protected function get_label_error_data($error, $order_id)
+		{
+			if ($error->getCode() !== PR_DHL_API_eCS_Asia::ERROR_OPEN_MANIFEST) {
+				return array();
+			}
+
+			$request = get_post_meta($order_id, self::MANIFEST_REQUEST_META, true);
+
+			return array(
+				'can_remove' => true,
+				'discard_shipment' => isset($request['shipment_id']) ? (string)$request['shipment_id'] : '',
+				'remove_text' => __('Discard the shipment of the manifest', 'dhl-for-woocommerce'),
+				'remove_confirm' => __('Only do this if DHL says that it does not have the shipment, otherwise the order gets two shipments. Discard it?', 'dhl-for-woocommerce'),
+			);
+		}
+
+		/**
+		 * Discards the shipment of a manifest that DHL never confirmed, so that the order can get a label.
+		 */
+		public function discard_manifest_ajax()
+		{
+			check_ajax_referer('create-dhl-label', 'pr_dhl_label_nonce');
+			$order_id = isset($_POST['order_id']) ? absint($_POST['order_id']) : 0;
+
+			if (empty($order_id) || !current_user_can('edit_shop_order', $order_id)) {
+				wp_send_json(array('error' => esc_html__('You are not allowed to edit this order.', 'dhl-for-woocommerce')));
+			}
+
+			$request = get_post_meta($order_id, self::MANIFEST_REQUEST_META, true);
+			$shipment_id = isset($_POST['discard_shipment']) ? wc_clean(wp_unslash($_POST['discard_shipment'])) : '';
+
+			// The page can be older than the latest manifest, which DHL may have accepted or may still be handling
+			if (
+				!empty($this->get_dhl_label_tracking($order_id)) ||
+				empty($request['shipment_id']) || (string)$request['shipment_id'] !== $shipment_id ||
+				(!empty($request['busy_since']) && time() - $request['busy_since'] < 90)
+			) {
+				wp_send_json(array('error' => esc_html__('The shipment of this order has changed in the meantime. Please reload the page.', 'dhl-for-woocommerce')));
+			}
+
+			delete_post_meta($order_id, self::MANIFEST_REQUEST_META);
+
+			wp_send_json(array('button_txt' => __('Generate Label', 'dhl-for-woocommerce')));
+		}
+
+		/**
+		 * Checks whether the shipment of an order can still be changed.
+		 *
+		 * @param int $order_id Order ID
+		 * @param array $label_tracking_info The label info of the order.
+		 *
+		 * @return string Why it cannot be changed, empty if it can.
+		 */
+		protected function get_edit_label_error($order_id, $label_tracking_info)
+		{
+			// Versions before 2.0.0 only marked the order itself when it was closed out
+			if (
+				!empty($label_tracking_info['closed_out']) || !empty($label_tracking_info['manifested']) ||
+				get_post_meta($order_id, '_pr_shipment_dhl_handover_note', true)
+			) {
+				return __('This shipment was already handed over to DHL, so it cannot be changed anymore.', 'dhl-for-woocommerce');
+			}
+
+			$label_items = $this->get_dhl_label_items($order_id);
+
+			// Versions before 2.0.0 emptied all fields when an order with a label was saved. Sending those to DHL
+			// would for example remove the cash on delivery from the shipment.
+			if (empty($label_items['pr_dhl_product'])) {
+				return __('The details of this label are no longer known, so it cannot be changed. Please delete it and create a new one.', 'dhl-for-woocommerce');
+			}
+
+			return '';
+		}
+
+		/**
+		 * Checks an AJAX request for the label of an order, and ends it if the request is not allowed.
+		 *
+		 * @return array The order ID and the label info.
+		 */
+		protected function get_ajax_label()
+		{
+			check_ajax_referer('create-dhl-label', 'pr_dhl_label_nonce');
+			$order_id = isset($_POST['order_id']) ? absint($_POST['order_id']) : 0;
+
+			if (empty($order_id) || !current_user_can('edit_shop_order', $order_id)) {
+				wp_send_json(array('error' => esc_html__('You are not allowed to edit this order.', 'dhl-for-woocommerce')));
+			}
+
+			$label_tracking_info = $this->get_dhl_label_tracking($order_id);
+
+			if (empty($label_tracking_info['shipment_id'])) {
+				wp_send_json(array('error' => esc_html__('This order has no DHL label. Please reload the page.', 'dhl-for-woocommerce')));
+			}
+
+			return array($order_id, $label_tracking_info);
+		}
+
+		/**
+		 * Gets the label of an order from DHL again.
+		 */
+		public function reprint_label_ajax()
+		{
+			list($order_id, $label_tracking_info) = $this->get_ajax_label();
+
+			if (!empty($label_tracking_info['manifested'])) {
+				wp_send_json(array('error' => esc_html__('DHL has no label for this shipment, because your shop prints it.', 'dhl-for-woocommerce')));
+			}
+
+			try {
+				$this->update_dhl_label_tracking($order_id, PR_DHL()->get_dhl_factory()->reprint_dhl_label($label_tracking_info));
+			} catch (Exception $e) {
+				wp_send_json(array('error' => $e->getMessage()));
+			}
+
+			wp_send_json(array(
+				'message' => __('DHL sent the label again. You can download or print it now.', 'dhl-for-woocommerce'),
+				'label_url' => $this->get_download_label_url($order_id),
+			));
+		}
+
+		/**
+		 * Sends the changed details of a shipment to DHL.
+		 */
+		public function edit_label_ajax()
+		{
+			list($order_id, $label_tracking_info) = $this->get_ajax_label();
+
+			$edit_error = $this->get_edit_label_error($order_id, $label_tracking_info);
+
+			if ($edit_error !== '') {
+				wp_send_json(array('error' => esc_html($edit_error)));
+			}
+
+			$old_items = $this->get_dhl_label_items($order_id);
+			$this->save_label_fields($order_id);
+
+			try {
+				$args = $this->get_label_args($order_id);
+
+				// Allow third parties to modify the args to the DHL APIs
+				$args = apply_filters('pr_shipping_dhl_label_args', $args, $order_id);
+
+				$label_tracking_info = PR_DHL()->get_dhl_factory()->edit_dhl_label($args, $label_tracking_info);
+			} catch (Exception $e) {
+				// The old label is still the one that the order has
+				$this->save_dhl_label_items($order_id, $old_items);
+
+				wp_send_json(array('error' => $e->getMessage()));
+			}
+
+			$warning = isset($label_tracking_info['warning']) ? $label_tracking_info['warning'] : '';
+			unset($label_tracking_info['warning']);
+			$this->update_dhl_label_tracking($order_id, $label_tracking_info);
+
+			do_action('pr_shipping_dhl_label_edited', $order_id);
+
+			wp_send_json(array(
+				'message' => __('DHL has changed the shipment. Please use the new label, not the old one.', 'dhl-for-woocommerce'),
+				'warning' => $warning,
+				'label_url' => $this->get_download_label_url($order_id),
+				'export_invoice_button' => $this->get_export_invoice_button($order_id),
+			));
+		}
+
+		/**
+		 * Shows the delivery events of an order.
+		 */
+		public function track_shipment_ajax()
+		{
+			list(, $label_tracking_info) = $this->get_ajax_label();
+
+			try {
+				$shipment = PR_DHL()->get_dhl_factory()->track_dhl_shipment($label_tracking_info['shipment_id']);
+			} catch (Exception $e) {
+				wp_send_json(array('error' => $e->getMessage()));
+			}
+
+			wp_send_json(array('tracking' => $this->get_tracking_events_html($shipment)));
+		}
+
+		/**
+		 * Builds the list of delivery events, with the newest first.
+		 *
+		 * @param object|null $shipment The shipment as DHL describes it.
+		 *
+		 * @return string The HTML.
+		 */
+		protected function get_tracking_events_html($shipment)
+		{
+			$events = isset($shipment->events) ? $shipment->events : array();
+			$events = array_values(array_filter(is_array($events) ? $events : array($events), 'is_object'));
+
+			if (empty($events)) {
+				return '<p>' . esc_html__('DHL has no delivery events for this shipment yet.', 'dhl-for-woocommerce') . '</p>';
+			}
+
+			$get_text = function ($object, $key) {
+				$text = isset($object->$key) && is_scalar($object->$key) ? trim((string)$object->$key) : '';
+
+				// DHL uses these for unknown values
+				return in_array(strtolower($text), array('-', 'null'), true) ? '' : $text;
+			};
+
+			// The times are comparable as text, apart from the separator that DHL is not consistent in
+			$get_time = function ($event) use ($get_text) {
+				return substr(str_replace('T', ' ', $get_text($event, 'dateTime')), 0, 16);
+			};
+
+			if ($get_time($events[0]) < $get_time($events[count($events) - 1])) {
+				$events = array_reverse($events);
+			}
+
+			$html = '';
+			$delivery_date = $get_text($shipment, 'expectedDeliveryDate');
+
+			if (preg_match('/^(\d{4})-?(\d{2})-?(\d{2})/', $delivery_date, $parts)) {
+				$html .= '<p>' . esc_html(sprintf(__('Expected delivery: %s', 'dhl-for-woocommerce'), $parts[1] . '-' . $parts[2] . '-' . $parts[3])) . '</p>';
+			}
+
+			$html .= '<ul>';
+
+			foreach ($events as $event) {
+
+				$time = $get_time($event);
+
+				if ($time !== '' && strtoupper($get_text($event, 'timezone')) === 'GMT') {
+					$time .= ' GMT';
+				}
+
+				$description = $get_text($event, 'description');
+				$texts = array($description === '' ? $get_text($event, 'status') : $description, $get_text($event, 'secondaryEvent'));
+
+				$address = isset($event->address) ? $event->address : null;
+				$place = array_filter(array($get_text($address, 'city'), $get_text($address, 'state'), $get_text($address, 'country')), 'strlen');
+				$service_point = $get_text(isset($event->servicePointAddress) ? $event->servicePointAddress : null, 'address');
+
+				$html .= sprintf(
+					'<li><strong>%1$s</strong><br />%2$s</li>',
+					esc_html($time),
+					implode('<br />', array_map('esc_html', array_filter(array_merge($texts, array($service_point, implode(', ', $place))), 'strlen')))
+				);
+			}
+
+			return $html . '</ul>';
+		}
+
+		/**
+		 * Downloads a document for a pickup in China.
+		 */
+		public function process_download_pickup_file()
+		{
+			if (!current_user_can('edit_shop_orders')) {
+				wp_die(esc_html__('You are not allowed to view this page.', 'dhl-for-woocommerce'), '', array('response' => 403));
+			}
+
+			$type = isset($_GET['type']) ? sanitize_key(wp_unslash($_GET['type'])) : '';
+			$key = isset($_GET['key']) ? wc_clean(wp_unslash($_GET['key'])) : '';
+
+			// The key becomes part of a file name, so never let it contain a path
+			if (in_array($type, array('pickup_note', 'bag_label'), true) && is_string($key) && preg_match('/^[A-Za-z0-9-]+\z/', $key)) {
+				try {
+					$this->download_label(PR_DHL()->get_dhl_factory()->get_dhl_label_file_info($type, $key)->path);
+				} catch (Exception $e) {
+					wp_die(esc_html($e->getMessage()));
+				}
+			}
+
+			wp_die(esc_html__('The file was not found.', 'dhl-for-woocommerce'), '', array('response' => 404));
+		}
+
+		/**
+		 * {@inheritdoc}
+		 */
+		protected function get_export_invoice_button($order_id)
+		{
+			$label_tracking_info = $this->get_dhl_label_tracking($order_id);
+
+			if (empty($label_tracking_info['has_export_invoice'])) {
+				return '';
+			}
+
+			return sprintf(
+				'<a href="%1$s" id="dhl-export-invoice" class="button">%2$s</a>',
+				esc_url(admin_url('admin-post.php?action=pr_dhl_export_invoice&order_id=' . absint($order_id))),
+				esc_html__('Export Invoice', 'dhl-for-woocommerce')
+			);
+		}
+
+		/**
+		 * Downloads the export invoice that DHL made for an order.
+		 */
+		public function process_download_export_invoice()
+		{
+			$order_id = isset($_GET['order_id']) ? absint($_GET['order_id']) : 0;
+
+			if (!current_user_can('edit_shop_orders')) {
+				wp_die(esc_html__('You are not allowed to view this page.', 'dhl-for-woocommerce'), '', array('response' => 403));
+			}
+
+			$label_tracking_info = $this->get_dhl_label_tracking($order_id);
+
+			if (!empty($label_tracking_info['has_export_invoice'])) {
+				try {
+					$this->download_label(PR_DHL()->get_dhl_factory()->get_dhl_label_file_info('invoice', $label_tracking_info['shipment_id'])->path);
+				} catch (Exception $e) {
+					wp_die(esc_html($e->getMessage()));
+				}
+			}
+
+			wp_die(esc_html__('The export invoice was not found.', 'dhl-for-woocommerce'), '', array('response' => 404));
 		}
 
 		public function print_document_action()

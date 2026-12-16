@@ -2,14 +2,14 @@
 /**
  * Plugin Name: DHL for WooCommerce eCS Asia
  * Plugin URI: https://github.com/Cybdyn-Systems/dhl-for-woocommerece-ecs
- * Description: WooCommerce integration for DHL eCommerce US & Asia
- * Author: DHL
- * Author URI: https://www.dhl.com/au-en/microsites/supply-chain/fulfillment-network/how-it-works/getting-started/fulfillment-for-woo-commerce.html
- * Version: 1.1.3
+ * Description: Unofficial WooCommerce integration for DHL eCommerce Asia
+ * Author: Cybdyn Systems
+ * Author URI: https://github.com/Cybdyn-Systems
+ * Version: 2.0.0
  * Text Domain: dhl-for-woocommerce
  * Domain Path: /lang
  * WC requires at least: 3.0
- * WC tested up to: 7.5
+ * WC tested up to: 10.0.7
  * Requires at least: 4.6
  *
  * This program is free software: you can redistribute it and/or modify
@@ -36,7 +36,7 @@ if (!class_exists('PR_DHL_WC')) :
 	class PR_DHL_WC
 	{
 
-		private $version = "1.1.3";
+		private $version = "2.0.0";
 
 		/**
 		 * Instance to call certain functions globally within the plugin
@@ -58,13 +58,6 @@ if (!class_exists('PR_DHL_WC')) :
 		 * @var PR_DHL_WC_Product
 		 */
 		protected $shipping_dhl_product = null;
-
-		/**
-		 * DHL Shipping Notice for user optin
-		 *
-		 * @var PR_DHL_WC_Notice
-		 */
-		protected $shipping_dhl_notice = null;
 
 		/**
 		 * DHL Shipping Order for label and tracking.
@@ -182,6 +175,10 @@ if (!class_exists('PR_DHL_WC')) :
 
 			$this->get_pr_dhl_wc_product();
 			$this->get_pr_dhl_wc_order();
+
+			if (is_admin()) {
+				new PR_DHL_WC_Label_Folder();
+			}
 		}
 
 		public function init_hooks()
@@ -248,7 +245,7 @@ if (!class_exists('PR_DHL_WC')) :
 		public function dhl_enqueue_scripts()
 		{
 			// Enqueue Styles
-			wp_enqueue_style('wc-shipment-dhl-label-css', PR_DHL_PLUGIN_DIR_URL . '/assets/css/pr-dhl-admin.css');
+			wp_enqueue_style('wc-shipment-dhl-label-css', PR_DHL_PLUGIN_DIR_URL . '/assets/css/pr-dhl-admin.css', array(), PR_DHL_VERSION . '.' . filemtime(PR_DHL_PLUGIN_DIR_PATH . '/assets/css/pr-dhl-admin.css'));
 
 			// Enqueue Scripts
 			$screen = get_current_screen();
@@ -260,6 +257,7 @@ if (!class_exists('PR_DHL_WC')) :
 					'ajax_url' => admin_url('admin-ajax.php'),
 					'loader_image' => admin_url('images/loading.gif'),
 					'test_con_nonce' => wp_create_nonce('pr-dhl-test-con'),
+					'request_error' => __('The connection test could not be completed. Please reload the page and try again.', 'dhl-for-woocommerce'),
 				);
 
 				wp_enqueue_script(
@@ -442,7 +440,7 @@ if (!class_exists('PR_DHL_WC')) :
 
 			try {
 				$shipping_dhl_settings = $this->get_shipping_dhl_settings();
-				$dhl_debug = isset($shipping_dhl_settings['dhl_debug']) ? $shipping_dhl_settings['dhl_debug'] : 'yes';
+				$dhl_debug = isset($shipping_dhl_settings['dhl_debug']) ? $shipping_dhl_settings['dhl_debug'] : 'no';
 
 				if (!$this->logger) {
 					$this->logger = new PR_DHL_Logger($dhl_debug);
@@ -460,7 +458,7 @@ if (!class_exists('PR_DHL_WC')) :
 
 			try {
 				$shipping_dhl_settings = $this->get_shipping_dhl_settings();
-				$dhl_debug = isset($shipping_dhl_settings['dhl_debug']) ? $shipping_dhl_settings['dhl_debug'] : 'yes';
+				$dhl_debug = isset($shipping_dhl_settings['dhl_debug']) ? $shipping_dhl_settings['dhl_debug'] : 'no';
 
 				if (!$this->logger) {
 					$this->logger = new PR_DHL_Logger($dhl_debug);
@@ -592,6 +590,27 @@ if (!class_exists('PR_DHL_WC')) :
 				return $upload_dir['basedir'] . '/woocommerce_dhl_label/';
 			}
 			return '';
+		}
+
+		/**
+		 * Retrieves where the label file of an order is.
+		 *
+		 * Only the file name of the saved path is used, so that changed label info can never point to another file.
+		 *
+		 * @param string $saved_path The path in the label info of the order.
+		 *
+		 * @return string The path in the label folder, or an empty string if it is not a label file.
+		 */
+		public function get_dhl_label_path($saved_path)
+		{
+			$folder = $this->get_dhl_label_folder_dir();
+			$file_name = is_string($saved_path) ? wp_basename(str_replace('\\', '/', $saved_path)) : '';
+
+			if ($folder === '' || !preg_match('/^dhl-label-.+\.(pdf|png|zpl)\z/i', $file_name)) {
+				return '';
+			}
+
+			return $folder . $file_name;
 		}
 
 		public function get_dhl_label_folder_url()

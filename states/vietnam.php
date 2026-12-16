@@ -10,7 +10,7 @@ defined('ABSPATH') || exit;
 
 $states['VN'] = array(
 	'VN-44' => __('An Giang', 'woocommerce'),
-	'VN-43' => __('Bà Rịa–Vũng Tàu', 'woocommerce'),
+	'VN-43' => __('Bà Rịa - Vũng Tàu', 'woocommerce'),
 	'VN-54' => __('Bắc Giang', 'woocommerce'),
 	'VN-53' => __('Bắc Kạn', 'woocommerce'),
 	'VN-55' => __('Bạc Liêu', 'woocommerce'),
@@ -65,7 +65,7 @@ $states['VN'] = array(
 	'VN-20' => __('Thái Bình', 'woocommerce'),
 	'VN-69' => __('Thái Nguyên', 'woocommerce'),
 	'VN-21' => __('Thanh Hóa', 'woocommerce'),
-	'VN-26' => __('Thừa Thiên–Huế', 'woocommerce'),
+	'VN-26' => __('Thừa Thiên Huế', 'woocommerce'),
 	'VN-46' => __('Tiền Giang', 'woocommerce'),
 	'VN-51' => __('Trà Vinh', 'woocommerce'),
 	'VN-07' => __('Tuyên Quang', 'woocommerce'),

@@ -26,6 +26,13 @@ if (!class_exists('PR_DHL_WC_Order')) :
 		protected $carrier = '';
 
 		/**
+		 * The order that the visitor has opened on the order tracking page.
+		 *
+		 * @var int
+		 */
+		protected $tracked_order_id = 0;
+
+		/**
 		 * Init and hook in the integration.
 		 */
 		public function __construct()
@@ -73,6 +80,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 			// add {tracking_note} placeholder
 			add_filter('woocommerce_email_format_string', array($this, 'add_tracking_note_email_placeholder'), 10, 2);
 
+			add_action('woocommerce_track_order', array($this, 'set_tracked_order'));
 			add_shortcode('pr_dhl_tracking_note', array($this, 'tracking_note_shortcode'));
 			add_shortcode('pr_dhl_tracking_link', array($this, 'tracking_link_shortcode'));
 		}
@@ -130,7 +138,8 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 			$delete_label = '';
 			if ($this->can_delete_label($order_id)) {
-				$delete_label = '<span class="wc_dhl_delete"><a href="#" id="dhl_delete_label">' . __('Delete Label', 'dhl-for-woocommerce') . '</a></span>';
+				$delete_text = esc_attr__('Delete Label', 'dhl-for-woocommerce');
+				$delete_label = '<span class="wc_dhl_delete"><a href="#" id="dhl_delete_label" class="button" title="' . $delete_text . '" aria-label="' . $delete_text . '"><span class="dashicons dashicons-trash" aria-hidden="true"></span></a></span>';
 			}
 
 			$main_button = '<button id="dhl-label-button" class="button button-primary button-save-form">' . __('Generate Label', 'dhl-for-woocommerce') . '</button>';
@@ -138,22 +147,31 @@ if (!class_exists('PR_DHL_WC_Order')) :
 			// Get tracking info if it exists
 			$label_tracking_info = $this->get_dhl_label_tracking($order_id);
 			// Check whether the label has already been created or not
-			if (empty($label_tracking_info)) {
-				$is_disabled = '';
+			$is_disabled = empty($label_tracking_info) ? '' : 'disabled';
 
-				$print_button = '<a href="#" id="dhl-label-print" class="button button-primary" download target="_blank">' . __('Download Label', 'dhl-for-woocommerce') . '</a>';
-			} else {
-				$is_disabled = 'disabled';
+			// The script sets the address itself. WordPress decodes entities in the data for scripts, so a saved address
+			// in this HTML would not stay escaped.
+			$print_button = '<a href="#" id="dhl-label-print" class="button button-primary" download target="_blank">' . __('Download', 'dhl-for-woocommerce') . '</a>';
 
-				$print_button = '<a href="' . $this->get_download_label_url($order_id) . '" id="dhl-label-print" class="button button-primary" download target="_blank">' . __('Download Label', 'dhl-for-woocommerce') . '</a>';
-			}
+			// Sends the label to a printer through the browser's print dialog.
+			// ($print_button above is the "Download" link.)
+			$print_label_button = '<button type="button" id="dhl-label-print-button" class="button button-primary">' . __('Print Label', 'dhl-for-woocommerce') . '</button>';
 
 			$dhl_label_data = array(
 				'main_button' => $main_button,
 				'delete_label' => $delete_label,
-				'print_button' => $print_button
+				'print_button' => $print_button,
+				'print_label_button' => $print_label_button,
+				'remove_label_text' => __('Remove the label from this order anyway', 'dhl-for-woocommerce'),
+				'remove_label_confirm' => __('DHL will not be contacted, so the shipment may still be active at DHL. Remove the label from this order?', 'dhl-for-woocommerce'),
+				'edit_save_text' => __('Send Changes to DHL', 'dhl-for-woocommerce'),
+				'edit_cancel_text' => __('Cancel', 'dhl-for-woocommerce'),
+				'request_error' => __('The request failed. Please reload the page and try again.', 'dhl-for-woocommerce'),
+				'print_error_load' => __('The label could not be loaded for printing. Please use the "Download" button instead.', 'dhl-for-woocommerce'),
+				'print_error_zpl' => __('ZPL labels cannot be printed from the browser. Set the label format to PDF or PNG in the DHL settings, then create the label again.', 'dhl-for-woocommerce'),
+				'print_error_pdf_viewer' => __('Your browser is set to download PDF files instead of opening them, so the label cannot be printed from this page. Allow PDF files to open in the browser, or use the "Download" button and print the file instead.', 'dhl-for-woocommerce'),
+				'print_error_browser' => __('Your browser could not print the label. Please use the "Download" button and print the file instead.', 'dhl-for-woocommerce')
 			);
-
 
 			echo '<div id="shipment-dhl-label-form">';
 
@@ -192,17 +210,50 @@ if (!class_exists('PR_DHL_WC_Order')) :
 				if (empty($label_tracking_info)) {
 					echo wp_kses_post($main_button);
 				} else {
-					echo wp_kses_post($print_button);
+					// Without a label from DHL there is nothing to download, for example after a manifest
+					$download_url = $this->get_download_label_url($order_id);
+
+					if ($download_url !== '') {
+						echo wp_kses_post(str_replace('href="#"', 'href="' . esc_url($download_url) . '"', $print_button));
+						echo wp_kses_post($print_label_button);
+					}
+
+					echo wp_kses_post($this->get_export_invoice_button($order_id));
 					echo wp_kses_post($delete_label);
+					echo wp_kses_post($this->get_label_tools($order_id));
 				}
 
-				wp_enqueue_script('wc-shipment-dhl-label-js', PR_DHL_PLUGIN_DIR_URL . '/assets/js/pr-dhl.js', array('jquery'), PR_DHL_VERSION);
+				wp_enqueue_script('wc-shipment-dhl-label-js', PR_DHL_PLUGIN_DIR_URL . '/assets/js/pr-dhl.js', array('jquery'), PR_DHL_VERSION . '.' . filemtime(PR_DHL_PLUGIN_DIR_PATH . '/assets/js/pr-dhl.js'));
 				wp_localize_script('wc-shipment-dhl-label-js', 'dhl_label_data', $dhl_label_data);
 			} else {
 				echo '<p class="wc_dhl_error">' . __('There are no DHL services available for the destination country!', 'dhl-for-woocommerce') . '</p>';
 			}
 
 			echo '</div>';
+		}
+
+		/**
+		 * Retrieves the button to download the export invoice of an order.
+		 *
+		 * @param int $order_id Order ID
+		 *
+		 * @return string The HTML, empty if there is no export invoice.
+		 */
+		protected function get_export_invoice_button($order_id)
+		{
+			return '';
+		}
+
+		/**
+		 * Retrieves the buttons for what can be done with an existing label.
+		 *
+		 * @param int $order_id Order ID
+		 *
+		 * @return string The HTML, empty if there is nothing.
+		 */
+		protected function get_label_tools($order_id)
+		{
+			return '';
 		}
 
 		protected function can_delete_label($order_id)
@@ -214,6 +265,23 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 
 		public function save_meta_box($post_id, $post = null)
+		{
+			// The fields are locked while there is a label, so saving the order would empty them
+			if (!empty($this->get_dhl_label_tracking($post_id))) {
+				return $this->get_dhl_label_items($post_id);
+			}
+
+			return $this->save_label_fields($post_id);
+		}
+
+		/**
+		 * Saves the submitted label fields.
+		 *
+		 * @param int $post_id Order ID
+		 *
+		 * @return array The saved fields.
+		 */
+		protected function save_label_fields($post_id)
 		{
 			// loop through inputs within id 'shipment-dhl-label-form'
 			$meta_box_ids = array('pr_dhl_product', 'pr_dhl_weight');
@@ -238,14 +306,35 @@ if (!class_exists('PR_DHL_WC_Order')) :
 		abstract public function get_additional_meta_ids();
 
 		/**
+		 * Checks an AJAX request for an order, and ends it if the user may not edit that order.
+		 *
+		 * @return int The order ID.
+		 */
+		protected function get_ajax_order_id()
+		{
+			check_ajax_referer('create-dhl-label', 'pr_dhl_label_nonce');
+			$order_id = isset($_POST['order_id']) ? absint($_POST['order_id']) : 0;
+
+			if (empty($order_id) || !current_user_can('edit_shop_order', $order_id)) {
+				wp_send_json(array('error' => esc_html__('You are not allowed to edit this order.', 'dhl-for-woocommerce')));
+			}
+
+			return $order_id;
+		}
+
+		/**
 		 * Order Tracking Save AJAX
 		 *
 		 * Function for saving tracking items
 		 */
 		public function save_meta_box_ajax()
 		{
-			check_ajax_referer('create-dhl-label', 'pr_dhl_label_nonce');
-			$order_id = wc_clean($_POST['order_id']);
+			$order_id = $this->get_ajax_order_id();
+
+			// The page can be older than the label, for example when it was created in bulk
+			if (!empty($this->get_dhl_label_tracking($order_id))) {
+				wp_send_json(array('error' => __('This order already has a DHL label. Please reload the page.', 'dhl-for-woocommerce')));
+			}
 
 			// Save inputted data first
 			$this->save_meta_box($order_id);
@@ -269,44 +358,74 @@ if (!class_exists('PR_DHL_WC_Order')) :
 				do_action('pr_shipping_dhl_label_created', $order_id);
 
 				wp_send_json(array(
-					'download_msg' => __('Your DHL label is ready to download, click the "Download Label" button above"', 'dhl-for-woocommerce'),
-					'button_txt' => __('Download Label', 'dhl-for-woocommerce'),
+					'download_msg' => __('Your DHL label is ready to download, click the "Download" button above"', 'dhl-for-woocommerce'),
+					'button_txt' => __('Download', 'dhl-for-woocommerce'),
 					'label_url' => $label_url,
 					'tracking_note' => $tracking_note,
 					'tracking_note_type' => $tracking_note_type,
+					'export_invoice_button' => $this->get_export_invoice_button($order_id),
+					'label_tools' => $this->get_label_tools($order_id),
 				));
 			} catch (Exception $e) {
 
-				wp_send_json(array('error' => $e->getMessage()));
+				wp_send_json(array('error' => $e->getMessage()) + $this->get_label_error_data($e, $order_id));
 			}
 
 			wp_die();
 		}
 
+		/**
+		 * Gets what else the order page needs to know when a label could not be created.
+		 *
+		 * @param Exception $error The error.
+		 * @param int $order_id Order ID
+		 *
+		 * @return array With "can_remove" the page offers to discard what blocks the label. It then also needs the
+		 *               "remove_text" of that link, the "remove_confirm" question and the "discard_shipment" ID.
+		 */
+		protected function get_label_error_data($error, $order_id)
+		{
+			return array();
+		}
+
 		public function delete_label_ajax()
 		{
-			check_ajax_referer('create-dhl-label', 'pr_dhl_label_nonce');
-			$order_id = wc_clean($_POST['order_id']);
+			$order_id = $this->get_ajax_order_id();
 
 			try {
+
+				// The way out when DHL can never confirm the delete, e.g. the shipment no longer exists there.
+				// The tracking number is left out, so that the order note keeps the only copy of it.
+				if (!empty($_POST['remove_only'])) {
+					$this->delete_dhl_label_tracking($order_id);
+
+					wp_send_json(array(
+						'button_txt' => __('Generate Label', 'dhl-for-woocommerce')
+					));
+				}
 
 				$args = $this->delete_label_args($order_id);
 				$dhl_obj = PR_DHL()->get_dhl_factory();
 
-				// Delete meta data first in case there is an error with the API call
-				$this->delete_dhl_label_tracking($order_id);
+				// Keep the label record until DHL confirms, otherwise a refused delete could never be retried
 				$dhl_obj->delete_dhl_label($args);
+				$this->delete_dhl_label_tracking($order_id);
 
 				$tracking_num = $args['tracking_number'];
 
 				wp_send_json(array(
-					'download_msg' => __('Your DHL label is ready to download, click the "Download Label" button above"', 'dhl-for-woocommerce'),
+					'download_msg' => __('Your DHL label is ready to download, click the "Download" button above"', 'dhl-for-woocommerce'),
 					'button_txt' => __('Generate Label', 'dhl-for-woocommerce'),
 					'dhl_tracking_num' => $tracking_num
 				));
 			} catch (Exception $e) {
 
-				wp_send_json(array('error' => $e->getMessage()));
+				$label_tracking_info = $this->get_dhl_label_tracking($order_id);
+
+				wp_send_json(array(
+					'error' => $e->getMessage(),
+					'can_remove' => !empty($label_tracking_info)
+				));
 			}
 		}
 
@@ -326,7 +445,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 			// If no 'label_path' isset but a 'label_url' is set them return it...
 			// ... this indicates an old download style label!
 			if (!isset($label_tracking_info['label_path']) && isset($label_tracking_info['label_url'])) {
-				return $label_tracking_info['label_url'];
+				return esc_url_raw($label_tracking_info['label_url']);
 			}
 
 			// Override URL with our solution's download label endpoint:
@@ -356,7 +475,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 			$return_label_number = $this->get_return_label_number($order_id);
 			if ($return_label_number) {
-				$tracking_note_return_label = sprintf(__("\n Return Label Number: %s", 'dhl-for-woocommerce'), $return_label_number);
+				$tracking_note_return_label = sprintf(__("\n Return Label Number: %s", 'dhl-for-woocommerce'), esc_html($return_label_number));
 				$tracking_note_new = $tracking_note_new . $tracking_note_return_label;
 			}
 
@@ -371,7 +490,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 				return '';
 			}
 
-			return sprintf(__('<a href="%s%s" target="_blank">%s</a>', 'dhl-for-woocommerce'), $this->get_tracking_url(), $label_tracking_info['tracking_number'], $label_tracking_info['tracking_number']);
+			return sprintf(__('<a href="%s%s" target="_blank">%s</a>', 'dhl-for-woocommerce'), esc_url($this->get_tracking_url()), rawurlencode($label_tracking_info['tracking_number']), esc_html($label_tracking_info['tracking_number']));
 		}
 
 		protected function get_return_label_number($order_id)
@@ -423,7 +542,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 			if ($order = wc_get_order($order_id)) {
 
-				return $this->get_tracking_note($order->get_id());
+				return $this->can_view_tracking($order) ? $this->get_tracking_note($order->get_id()) : '';
 			}
 
 			return '';
@@ -438,10 +557,47 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 			if ($order = wc_get_order($order_id)) {
 
-				return $this->get_tracking_link($order->get_id());
+				return $this->can_view_tracking($order) ? $this->get_tracking_link($order->get_id()) : '';
 			}
 
 			return '';
+		}
+
+		/**
+		 * Remembers the order of the order tracking page, after WooCommerce has checked the billing email.
+		 *
+		 * @param int $order_id Order ID
+		 */
+		public function set_tracked_order($order_id)
+		{
+			$this->tracked_order_id = (int)$order_id;
+		}
+
+		/**
+		 * Checks whether the shortcodes may show the tracking number of an order to the current visitor.
+		 *
+		 * That is shop staff, the customer of the order, and guests who use the link with their order key or the order
+		 * tracking page.
+		 *
+		 * @param WC_Abstract_Order $order The order.
+		 *
+		 * @return bool
+		 */
+		protected function can_view_tracking($order)
+		{
+			$can_view = current_user_can('edit_shop_order', $order->get_id()) || $order->get_id() === $this->tracked_order_id;
+
+			// A refund has no customer and no key
+			if (!$can_view && $order instanceof WC_Order) {
+				$key = isset($_GET['key']) ? wc_clean(wp_unslash($_GET['key'])) : '';
+
+				// Orders of guests have 0 as the customer, just like visitors who are not logged in
+				$can_view = (is_user_logged_in() && (int)$order->get_customer_id() === get_current_user_id()) ||
+					(is_string($key) && $key !== '' && $order->key_is_valid($key));
+			}
+
+			// For shops that use the shortcodes where there is no visitor, like in emails
+			return (bool)apply_filters('pr_shipping_dhl_show_tracking', $can_view, $order);
 		}
 
 		/**
@@ -455,11 +611,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 		public function save_dhl_label_tracking($order_id, $tracking_items)
 		{
 
-			if (isset($tracking_items['label_path']) && validate_file($tracking_items['label_path']) === 2) {
-				$tracking_items['label_path'] = wp_slash($tracking_items['label_path']);
-			}
-
-			update_post_meta($order_id, '_pr_shipment_dhl_label_tracking', $tracking_items);
+			$this->update_dhl_label_tracking($order_id, $tracking_items);
 
 			$tracking_details = array(
 				'carrier' => $this->carrier,
@@ -469,6 +621,23 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 			// Primarily added for "Advanced Tracking" plugin integration
 			do_action('pr_save_dhl_label_tracking', $order_id, $tracking_details);
+		}
+
+		/**
+		 * Changes the saved label info of an order, when the shipment itself stays the same.
+		 *
+		 * @param int $order_id Order ID
+		 * @param array $tracking_items The label info
+		 *
+		 * @return void
+		 */
+		public function update_dhl_label_tracking($order_id, $tracking_items)
+		{
+			if (isset($tracking_items['label_path']) && validate_file($tracking_items['label_path']) === 2) {
+				$tracking_items['label_path'] = wp_slash($tracking_items['label_path']);
+			}
+
+			update_post_meta($order_id, '_pr_shipment_dhl_label_tracking', $tracking_items);
 		}
 
 		/*
@@ -593,11 +762,13 @@ if (!class_exists('PR_DHL_WC_Order')) :
 			}
 
 			if (!empty($this->shipping_dhl_settings['dhl_add_weight'])) {
+				// The setting is text, and shops can enter it with a decimal comma
+				$add_weight = (float)str_replace(',', '.', $this->shipping_dhl_settings['dhl_add_weight']);
 
 				if ($this->shipping_dhl_settings['dhl_add_weight_type'] == 'absolute') {
-					$total_weight += $this->shipping_dhl_settings['dhl_add_weight'];
+					$total_weight += $add_weight;
 				} elseif ($this->shipping_dhl_settings['dhl_add_weight_type'] == 'percentage') {
-					$total_weight += $total_weight * ($this->shipping_dhl_settings['dhl_add_weight'] / 100);
+					$total_weight += $total_weight * ($add_weight / 100);
 				}
 			}
 
@@ -647,6 +818,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 			// Get WC specific details; order id, currency, units of measure, COD amount (if COD used)
 			$args['order_details']['order_id'] = $order_id;
+			$args['wc_order_id'] = $order_id;
 			// $args['order_details']['currency'] = get_woocommerce_currency();
 			$args['order_details']['currency'] = $this->get_wc_currency($order_id);
 			$weight_units = get_option('woocommerce_weight_unit');
@@ -786,8 +958,6 @@ if (!class_exists('PR_DHL_WC_Order')) :
 				$new_item['qty'] = $item['qty'];
 				// Get 1 item value not total items, based on ordered items in case currency is different that set product price
 				$new_item['item_value'] = ($item['line_total'] / $item['qty']);
-				// Sum 'line_total' to get items total value w/ discounts!
-				$args['order_details']['items_value'] += $item['line_total'];
 
 				$product = wc_get_product($item['product_id']);
 
@@ -798,7 +968,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 
 				$country_value = get_post_meta($item['product_id'], '_dhl_manufacture_country', true);
 				if (!empty($country_value)) {
-					$new_item['country_origin'] = $country_value;
+					$new_item['origin'] = $country_value;
 				}
 
 				$hs_code = get_post_meta($item['product_id'], '_dhl_hs_code', true);
@@ -853,6 +1023,9 @@ if (!class_exists('PR_DHL_WC_Order')) :
 				// } elseif ( ! empty( $product->post->post_content ) ) {
 				// 	$new_item['item_description'] = $product->post->post_content;
 				// }
+
+				// Only sum the items that are in the package, with the same value as DHL gets for the item itself
+				$args['order_details']['items_value'] += floatval($new_item['item_value']) * $new_item['qty'];
 
 				array_push($args['items'], $new_item);
 			}
@@ -910,7 +1083,7 @@ if (!class_exists('PR_DHL_WC_Order')) :
 		 */
 		public function woocommerce_subscriptions_renewal_order_meta_query($order_meta_query)
 		{
-			$order_meta_query .= " AND `meta_key` NOT IN ( '_pr_shipment_dhl_label_tracking' )";
+			$order_meta_query .= " AND `meta_key` NOT IN ( '_pr_shipment_dhl_label_tracking', '_pr_shipment_dhl_pending_shipment', '_pr_shipment_dhl_manifest_request', '_pr_shipment_dhl_handover_note' )";
 
 			return $order_meta_query;
 		}
@@ -955,9 +1128,23 @@ if (!class_exists('PR_DHL_WC_Order')) :
 					return;
 				}
 
+				// "load-edit.php" fires BEFORE WordPress checks the user's capability and the
+				// "bulk-posts" nonce of the orders list, so both must be checked here.
+				if (!current_user_can('edit_shop_orders')) {
+					wp_die(esc_html__('You are not allowed to perform DHL actions on orders.', 'dhl-for-woocommerce'), '', array('response' => 403));
+				}
+
+				check_admin_referer('bulk-posts');
+
 				// Make sure order IDs are submitted
 				if (isset($_REQUEST['post'])) {
-					$order_ids = array_map('absint', $_REQUEST['post']);
+					$order_ids = array_map('absint', (array)$_REQUEST['post']);
+				}
+
+				foreach ($order_ids as $order_id) {
+					if (!current_user_can('edit_shop_order', $order_id)) {
+						wp_die(esc_html__('You are not allowed to edit one or more of the selected orders.', 'dhl-for-woocommerce'), '', array('response' => 403));
+					}
 				}
 
 				$orders_count = count($order_ids);
@@ -1099,8 +1286,10 @@ if (!class_exists('PR_DHL_WC_Order')) :
 							do_action('pr_shipping_dhl_label_created', $order_id);
 						}
 
-						if (!empty($label_tracking_info['label_path'])) {
-							array_push($merge_files, $label_tracking_info['label_path']);
+						$label_path = isset($label_tracking_info['label_path']) ? PR_DHL()->get_dhl_label_path($label_tracking_info['label_path']) : '';
+
+						if ($label_path !== '') {
+							array_push($merge_files, $label_path);
 						}
 					} catch (Exception $e) {
 						$array_messages[] = array(
@@ -1304,11 +1493,11 @@ if (!class_exists('PR_DHL_WC_Order')) :
 					return;
 				}
 
-				$label_path = $label_tracking_info['label_path'];
+				$label_path = isset($label_tracking_info['label_path']) ? PR_DHL()->get_dhl_label_path($label_tracking_info['label_path']) : '';
 
 				if (false == $this->download_label($label_path)) {
 					array_push($array_messages, array(
-						'message' => __('Unable to download file. Label appears to be invalid or is missing. Please try again.', 'dhl-for-woocommerce'),
+						'message' => __('Unable to download file. Label appears to be invalid or is missing. Use "Reprint from DHL" in the order to get the label again.', 'dhl-for-woocommerce'),
 						'type' => 'error'
 					));
 				}
